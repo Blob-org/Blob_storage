@@ -67,6 +67,8 @@ Full reference with request/response schemas: **http://localhost:3000/docs** (Sw
 
 All three routes need `Authorization: Bearer <access token>` and return `401` without a valid one. If S3 can't be reached they return `502`.
 
+Errors are `{ error, code }`. `error` is English text for people reading responses and logs and may be reworded. `code` is stable, so clients key on it: blob_frontend shows it in the user's language. The codes are `unauthorized` (401), `missing_file` (400), `file_too_large` (413, which also carries `maxBytes`), `not_found` (404) and `storage_unavailable` (502). They are listed once in `ERRORS` in `src/routes.ts` and as an enum in `openapi.yaml`, and `src/openapi.test.ts` fails if the two differ.
+
 Each upload is stored as two objects: `files/<user>/<id>` (the bytes) and `files/<user>/<id>.json` (the record above). The `sha256` is computed when the file is uploaded. Downloads go straight from S3 to the client, so the server doesn't re-check it; a client can compare it with the downloaded bytes.
 
 ```bash

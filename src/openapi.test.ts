@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import spec from "../openapi.yaml";
 import { docsRoutes } from "./docs";
 import { createLogger } from "./log";
-import { createRoutes } from "./routes";
+import { createRoutes, ERROR_CODES } from "./routes";
 import { createMemoryStore } from "./storage";
 
 // Served for people, not part of the API, so not in the spec.
@@ -48,4 +48,19 @@ test("serves the spec as JSON and a Swagger UI page", async () => {
     const page = await docsRoutes["/docs"].GET();
     expect(page.headers.get("content-type")).toContain("text/html");
     expect(await page.text()).toContain("SwaggerUIBundle");
+});
+
+test("the spec's error codes are exactly the ones the service sends", () => {
+    const { Error: errorSchema } = (
+        spec as {
+            components: {
+                schemas: {
+                    Error: { properties: { code: { enum: string[] } } };
+                };
+            };
+        }
+    ).components.schemas;
+    expect([...errorSchema.properties.code.enum].sort()).toEqual(
+        [...ERROR_CODES].sort(),
+    );
 });

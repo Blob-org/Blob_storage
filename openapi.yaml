@@ -52,6 +52,7 @@ paths:
                 $ref: "#/components/schemas/Error"
               example:
                 error: Missing 'file' field
+                code: missing_file
         "401":
           $ref: "#/components/responses/Unauthorized"
         "413":
@@ -62,6 +63,8 @@ paths:
                 $ref: "#/components/schemas/Error"
               example:
                 error: File is larger than 26214400 bytes
+                code: file_too_large
+                maxBytes: 26214400
         "502":
           $ref: "#/components/responses/StorageUnavailable"
 
@@ -142,6 +145,7 @@ paths:
                 $ref: "#/components/schemas/Error"
               example:
                 error: Not found
+                code: not_found
         "502":
           $ref: "#/components/responses/StorageUnavailable"
 
@@ -179,6 +183,7 @@ paths:
                 $ref: "#/components/schemas/Error"
               example:
                 error: Not found
+                code: not_found
         "502":
           $ref: "#/components/responses/StorageUnavailable"
 
@@ -199,6 +204,7 @@ components:
             $ref: "#/components/schemas/Error"
           example:
             error: Unauthorized
+            code: unauthorized
     StorageUnavailable:
       description: S3 could not be reached. The server log has the cause.
       content:
@@ -207,6 +213,7 @@ components:
             $ref: "#/components/schemas/Error"
           example:
             error: Storage unavailable
+            code: storage_unavailable
 
   schemas:
     StoredFile:
@@ -260,7 +267,20 @@ components:
 
     Error:
       type: object
-      required: [error]
+      required: [error, code]
       properties:
         error:
           type: string
+          description: English text for people reading responses and logs; may be reworded.
+        code:
+          type: string
+          description: Stable identifier for the error. Clients key on this (e.g. to translate it).
+          enum:
+            - unauthorized
+            - missing_file
+            - file_too_large
+            - not_found
+            - storage_unavailable
+        maxBytes:
+          type: integer
+          description: With `file_too_large`, the upload limit in bytes.

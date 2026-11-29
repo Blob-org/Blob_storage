@@ -157,6 +157,11 @@ test("rejects files over the size limit", async () => {
         await signToken("u"),
     );
     expect(response.status).toBe(413);
+    expect(await response.json()).toEqual({
+        error: "File is larger than 10 bytes",
+        code: "file_too_large",
+        maxBytes: 10,
+    });
     expect(store.objects.size).toBe(0);
 
     server.stop(true);
@@ -172,6 +177,10 @@ test("returns 502 when the store is unavailable", async () => {
         await signToken("u"),
     );
     expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({
+        error: "Storage unavailable",
+        code: "storage_unavailable",
+    });
 
     store.readJson = () => Promise.reject(new Error("S3 down"));
     const download = await fetch(`${base}/download/${crypto.randomUUID()}`, {
@@ -223,7 +232,12 @@ test("lists only the caller's files, newest first", async () => {
 
     expect(await listNames(owner)).toEqual(["second.txt", "first.txt"]);
     expect(await listNames(other)).toEqual(["theirs.txt"]);
-    expect((await fetch(`${base}/files`)).status).toBe(401);
+    const anonymous = await fetch(`${base}/files`);
+    expect(anonymous.status).toBe(401);
+    expect(await anonymous.json()).toEqual({
+        error: "Unauthorized",
+        code: "unauthorized",
+    });
 
     server.stop(true);
 });
@@ -249,6 +263,10 @@ test("returns 404 for unknown or malformed ids", async () => {
             headers: bearer(token),
         });
         expect(response.status).toBe(404);
+        expect(await response.json()).toEqual({
+            error: "Not found",
+            code: "not_found",
+        });
     }
 
     server.stop(true);
@@ -604,6 +622,10 @@ test("logs why an upload was rejected", async () => {
         headers: bearer(token),
     });
     expect(missing.status).toBe(400);
+    expect(await missing.json()).toEqual({
+        error: "Missing 'file' field",
+        code: "missing_file",
+    });
 
     const notAForm = await fetch(`${base}/upload`, {
         method: "POST",

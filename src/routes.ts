@@ -5,6 +5,31 @@ import type { Logger } from "./log";
 import { type Handler, logRoute, type RequestContext } from "./requestLog";
 import { type FileStore, fileKey } from "./storage";
 
+// Every error this service answers with. `code` is stable and clients key
+// on it (blob_frontend translates it); `error` is English text for people
+// reading responses and logs, and may be reworded.
+const ERRORS = {
+    unauthorized: "Unauthorized",
+    missing_file: "Missing 'file' field",
+    file_too_large: "File is too large",
+    not_found: "Not found",
+    storage_unavailable: "Storage unavailable",
+} as const;
+
+export type ErrorCode = keyof typeof ERRORS;
+
+export const ERROR_CODES = Object.keys(ERRORS) as ErrorCode[];
+
+// An error response: { error, code }, plus any extra fields (which may also
+// replace the default `error` text).
+function fail(
+    code: ErrorCode,
+    status: number,
+    extra: Record<string, unknown> = {},
+) {
+    return Response.json({ error: ERRORS[code], code, ...extra }, { status });
+}
+
 const idPattern = /^[0-9a-f-]{36}$/;
 
 type StoredFile = {
@@ -54,7 +79,7 @@ export function createRoutes({
             operation,
             error: String(error),
         });
-        return Response.json({ error: "Storage unavailable" }, { status: 502 });
+        return fail("storage_unavailable", 502);
     }
 
     const preflight = () =>
@@ -92,10 +117,7 @@ export function createRoutes({
                     });
                 }
                 ctx.log.warn("auth failed", { reason: auth.reason });
-                response = Response.json(
-                    { error: "Unauthorized" },
-                    { status: 401 },
-                );
+                response = fail("unauthorized", 401);
             }
             for (const [name, value] of Object.entries(corsHeaders)) {
                 response.headers.set(name, value);
@@ -129,10 +151,7 @@ export function createRoutes({
                         reason: "bad form",
                         userId,
                     });
-                    return Response.json(
-                        { error: "Missing 'file' field" },
-                        { status: 400 },
-                    );
+                    return fail("missing_file", 400);
                 }
                 const file = form.get("file");
                 if (!(file instanceof File)) {
@@ -140,10 +159,7 @@ export function createRoutes({
                         reason: "missing file",
                         userId,
                     });
-                    return Response.json(
-                        { error: "Missing 'file' field" },
-                        { status: 400 },
-                    );
+                    return fail("missing_file", 400);
                 }
 
                 if (file.size > maxUploadBytes) {
@@ -152,12 +168,10 @@ export function createRoutes({
                         size: file.size,
                         userId,
                     });
-                    return Response.json(
-                        {
-                            error: `File is larger than ${maxUploadBytes} bytes`,
-                        },
-                        { status: 413 },
-                    );
+                    return fail("file_too_large", 413, {
+                        error: `File is larger than ${maxUploadBytes} bytes`,
+                        maxBytes: maxUploadBytes,
+                    });
                 }
 
                 const bytes = new Uint8Array(await file.arrayBuffer());
@@ -269,10 +283,7 @@ export function createRoutes({
                     }
                     if (!meta) {
                         ctx.log.info("file not found", { fileId: id, userId });
-                        return Response.json(
-                            { error: "Not found" },
-                            { status: 404 },
-                        );
+                        return fail("not_found", 404);
                     }
                     ctx.log.info("file deleted", {
                         fileId: id,
@@ -304,10 +315,7 @@ export function createRoutes({
                     }
                     if (!meta) {
                         ctx.log.info("file not found", { fileId: id, userId });
-                        return Response.json(
-                            { error: "Not found" },
-                            { status: 404 },
-                        );
+                        return fail("not_found", 404);
                     }
 
                     const expiresAt = new Date(
