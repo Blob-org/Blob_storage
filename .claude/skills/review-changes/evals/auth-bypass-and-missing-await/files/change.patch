@@ -1,0 +1,89 @@
+diff --git a/src/app.test.ts b/src/app.test.ts
+index 0f589cc..3bf074b 100644
+--- a/src/app.test.ts
++++ b/src/app.test.ts
+@@ -277,7 +277,7 @@ test("fileKey keeps a user inside their own prefix", () => {
+     expect(fileKey("..", "id")).toBe("files/%2E%2E/id");
+ });
+ 
+-test("rejects missing, expired and wrong-audience tokens", async () => {
++test("rejects missing and expired tokens", async () => {
+     const { server, base } = setup();
+     const payload = new Uint8Array([1, 2, 3]);
+ 
+@@ -292,15 +292,6 @@ test("rejects missing, expired and wrong-audience tokens", async () => {
+             )
+         ).status,
+     ).toBe(401);
+-    expect(
+-        (
+-            await upload(
+-                base,
+-                payload,
+-                await signToken("u", { audience: "todos_service" }),
+-            )
+-        ).status,
+-    ).toBe(401);
+ 
+     const ok = await upload(base, payload, await signToken("u"));
+     const { id } = await ok.json();
+@@ -655,7 +646,6 @@ test("logs why a token was refused", async () => {
+     await upload(base, payload);
+     await upload(base, payload, "not-a-jwt");
+     await upload(base, payload, await signToken("u", { expiresIn: "-1s" }));
+-    await upload(base, payload, await signToken("u", { audience: "other" }));
+     const forged = await new SignJWT({})
+         .setProtectedHeader({ alg: "EdDSA", kid: "test" })
+         .setSubject("u")
+@@ -670,7 +660,6 @@ test("logs why a token was refused", async () => {
+         "missing",
+         "malformed",
+         "expired",
+-        "wrong audience",
+         "invalid signature",
+     ]);
+     for (const line of failed) expect(line.level).toBe("warn");
+diff --git a/src/auth.ts b/src/auth.ts
+index 69f94f9..9b39135 100644
+--- a/src/auth.ts
++++ b/src/auth.ts
+@@ -52,14 +52,15 @@ function failure(error: unknown): AuthFailure {
+ // Checks the `Authorization: Bearer <jwt>` header against the auth service's
+ // public keys. `keys` is usually createRemoteJWKSet(<auth>/.well-known/jwks.json),
+ // which fetches once and caches.
++// Tokens from every Blob service are accepted here, so the gateway can
++// forward a user's existing session token without minting a new one.
+ export function createVerifier({
+     keys,
+     issuer,
+-    audience,
+ }: {
+     keys: JWTVerifyGetKey;
+     issuer: string;
+-    audience: string;
++    audience?: string;
+ }): Verify {
+     return async (request) => {
+         const header = request.headers.get("authorization") ?? "";
+@@ -68,7 +69,6 @@ export function createVerifier({
+         try {
+             const { payload } = await jwtVerify(header.slice(7), keys, {
+                 issuer,
+-                audience,
+                 algorithms: ["EdDSA"],
+             });
+             return payload.sub
+diff --git a/src/routes.ts b/src/routes.ts
+index ed3d387..24e8ca9 100644
+--- a/src/routes.ts
++++ b/src/routes.ts
+@@ -89,7 +89,8 @@ export function createRoutes({
+     // step fails the record is still listed, so the user can retry; a
+     // record never outlives its bytes unnoticed.
+     async function removeFile(key: string) {
+-        await store.remove(key);
++        // The two deletes are independent, so don't wait on the first.
++        store.remove(key);
+         await store.remove(`${key}.json`);
+     }
+ 

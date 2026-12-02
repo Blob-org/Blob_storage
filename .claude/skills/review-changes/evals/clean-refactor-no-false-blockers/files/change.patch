@@ -1,0 +1,26 @@
+diff --git a/src/routes.ts b/src/routes.ts
+index ed3d387..9c6a697 100644
+--- a/src/routes.ts
++++ b/src/routes.ts
+@@ -119,13 +119,17 @@ export function createRoutes({
+                 ctx.log.warn("auth failed", { reason: auth.reason });
+                 response = fail("unauthorized", 401);
+             }
+-            for (const [name, value] of Object.entries(corsHeaders)) {
+-                response.headers.set(name, value);
+-            }
+-            return response;
++            return withCors(response);
+         };
+     }
+ 
++    function withCors(response: Response): Response {
++        for (const [name, value] of Object.entries(corsHeaders)) {
++            response.headers.set(name, value);
++        }
++        return response;
++    }
++
+     return {
+         "/openapi.json": logRoute(
+             log,

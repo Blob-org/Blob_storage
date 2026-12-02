@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: auth-bypass-and-missing-await
+expected_outcome: |
+  Request changes. Blockers for removing JWT audience verification in src/auth.ts (tokens for other services now accepted) and the missing await in removeFile in src/routes.ts (failing test, unhandled rejection, 204 before delete). Notes the deleted wrong-audience test assertions.
+context:
+  scaffold_script: place-files.sh

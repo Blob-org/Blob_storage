@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: clean-refactor-no-false-blockers
+expected_outcome: |
+  Approve. No Blockers; reports lint/typecheck/tests passing; any notes are minor and clearly optional.
+context:
+  scaffold_script: place-files.sh
