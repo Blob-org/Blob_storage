@@ -1,0 +1,52 @@
+diff --git a/src/app.test.ts b/src/app.test.ts
+index 6e78be4..ddf5f99 100644
+--- a/src/app.test.ts
++++ b/src/app.test.ts
+@@ -392,6 +392,25 @@ test("DELETE /files erases everything the caller owns and nothing else", async (
+     ]);
+ });
+ 
++test("DELETE /files removes many orphans", async () => {
++    const { store, base } = setup();
++    const token = await signToken("user-1");
++    for (let i = 0; i < 5; i++) {
++        await store.put(fileKey("user-1", crypto.randomUUID()), "orphan", {
++            type: "text/plain",
++        });
++    }
++
++    const response = await fetch(`${base}/files`, {
++        method: "DELETE",
++        headers: bearer(token),
++    });
++
++    expect(response.status).toBe(200);
++    expect(await response.json()).toEqual({ deleted: 0 });
++    expect(await store.list(fileKey("user-1", ""))).toEqual([]);
++});
++
+ test("returns 502 when a delete can't reach the store", async () => {
+     const { store, base, find } = setup();
+     const token = await signToken("user-1");
+diff --git a/src/routes.ts b/src/routes.ts
+index 2e8d6aa..efde7b4 100644
+--- a/src/routes.ts
++++ b/src/routes.ts
+@@ -233,9 +233,14 @@ export function createRoutes({
+                     const recordSet = new Set(records);
+                     // Orphaned bytes (an upload that failed before its
+                     // record was written) are personal data too.
+-                    for (const key of keys) {
+-                        if (!recordSet.has(key)) await store.remove(key);
+-                    }
++                    // Orphans are independent and removal is idempotent, so
++                    // they can go in parallel; a failure still aborts before
++                    // any record is touched, and the whole call can be retried.
++                    await Promise.all(
++                        keys
++                            .filter((key) => !recordSet.has(key))
++                            .map((key) => store.remove(key)),
++                    );
+                     for (const key of records) {
+                         await store.remove(key);
+                         deleted++;

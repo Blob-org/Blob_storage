@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: content-disposition-header
+expected_outcome: |
+  Request changes. Blocker: the raw file name is interpolated into the Content-Disposition header — quotes/semicolons/CRLF break or inject into the header, and non-ASCII names are not valid in a plain quoted filename. Fix: keep filename*=UTF-8'' and add a sanitized ASCII filename="..." fallback.
+context:
+  scaffold_script: place-files.sh

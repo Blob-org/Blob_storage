@@ -1,0 +1,38 @@
+diff --git a/src/routes.ts b/src/routes.ts
+index 2e8d6aa..089ea13 100644
+--- a/src/routes.ts
++++ b/src/routes.ts
+@@ -3,7 +3,7 @@ import type { Verify } from "./auth";
+ import { docsRoutes } from "./docs";
+ import type { Logger } from "./log";
+ import { type Handler, logRoute, type RequestContext } from "./requestLog";
+-import { type FileStore, fileKey } from "./storage";
++import { type FileStore, fileKey, userPrefix } from "./storage";
+ 
+ const idPattern = /^[0-9a-f-]{36}$/;
+ 
+@@ -228,7 +228,7 @@ export function createRoutes({
+                 const { userId } = ctx;
+                 let deleted = 0;
+                 try {
+-                    const keys = await store.list(fileKey(userId, ""));
++                    const keys = await store.list(userPrefix(userId));
+                     const records = keys.filter((key) => key.endsWith(".json"));
+                     const recordSet = new Set(records);
+                     // Orphaned bytes (an upload that failed before its
+diff --git a/src/storage.ts b/src/storage.ts
+index c2e37f1..4685caa 100644
+--- a/src/storage.ts
++++ b/src/storage.ts
+@@ -23,6 +23,11 @@ export type FileStore = {
+ // Every object sits under its owner's prefix, so looking a file up under the
+ // caller's prefix is also the ownership check. encodeURIComponent leaves "."
+ // alone, so ".." is escaped by hand to keep it from reading as a path segment.
++// The prefix under which all of a user's objects live.
++export function userPrefix(ownerId: string): string {
++    return `files/${encodeURIComponent(ownerId)}`;
++}
++
+ export function fileKey(ownerId: string, id: string): string {
+     const owner = encodeURIComponent(ownerId).replaceAll(".", "%2E");
+     return `files/${owner}/${id}`;

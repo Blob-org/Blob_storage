@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: parallel-upload-writes
+expected_outcome: |
+  Request changes. Blocker: writing bytes and record in parallel breaks the documented bytes-before-record invariant — if the bytes write fails or lags, a record exists for missing bytes (listed file whose download is broken), with no cleanup. Fix: keep the writes sequential (or clean up on partial failure). Notes no test covers partial write failure.
+context:
+  scaffold_script: place-files.sh

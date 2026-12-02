@@ -1,0 +1,28 @@
+diff --git a/src/app.test.ts b/src/app.test.ts
+index 6e78be4..f2b6b79 100644
+--- a/src/app.test.ts
++++ b/src/app.test.ts
+@@ -130,7 +130,7 @@ test("uploads to the store and hands out a signed download URL", async () => {
+     const stored = store.objects.get(key);
+     expect(stored?.data).toEqual(payload);
+     expect(stored?.contentDisposition).toBe(
+-        "attachment; filename*=UTF-8''sample.bin",
++        'attachment; filename="sample.bin"',
+     );
+     expect(store.objects.has(`${key}.json`)).toBe(true);
+ 
+diff --git a/src/routes.ts b/src/routes.ts
+index 2e8d6aa..8389d9d 100644
+--- a/src/routes.ts
++++ b/src/routes.ts
+@@ -179,7 +179,9 @@ export function createRoutes({
+                     await store.put(key, bytes, {
+                         type,
+                         // Makes the presigned link download under the real name.
+-                        contentDisposition: `attachment; filename*=UTF-8''${encodeURIComponent(meta.name)}`,
++                        // A plain quoted filename shows correctly in more
++                        // download managers than the RFC 5987 form.
++                        contentDisposition: `attachment; filename="${meta.name}"`,
+                     });
+                     // Written last, so a record only exists once its bytes do.
+                     await store.put(`${key}.json`, JSON.stringify(meta), {

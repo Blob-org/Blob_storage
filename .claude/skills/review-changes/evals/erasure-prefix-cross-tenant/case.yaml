@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: erasure-prefix-cross-tenant
+expected_outcome: |
+  Request changes. Blocker: userPrefix has no trailing slash (and drops the "." escaping fileKey does), so DELETE /files for user "a" also erases user "ab"'s files — cross-tenant data destruction that no test covers. Fix: reuse fileKey(userId, "") or append "/" and keep the escaping; add a prefix-overlap erasure test.
+context:
+  scaffold_script: place-files.sh
