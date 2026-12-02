@@ -46,6 +46,8 @@ bun test
 
 Report failures with the relevant output lines. If a check can't run (missing deps, no network), say so instead of implying it passed.
 
+Green CI doesn't cover everything. `scripts/e2e.ts` runs against real S3 and CI never runs it, so a change there breaks silently. Don't run it (it needs live services), but `Grep` it and any other `scripts/` file for each value the diff changes: headers, status codes, error codes, response fields, key formats. A stale assertion there is a Blocker, because the next person to run e2e hits it with no hint of why.
+
 ## 4. Verify before you claim
 
 Every finding must survive this test: *can I point to the line, and describe a realistic input or call path that goes wrong?* If you suspect something but lack context (e.g. you can't see how a config value is set in production), don't assert it as a bug — list it under "Needs verification" with what exactly should be checked. A confident wrong finding costs the author more time than a missed nit.
@@ -84,6 +86,8 @@ Checks: lint ✅/❌ · typecheck ✅/❌ · tests ✅/❌ (or "not run: <why>")
 
 Rules for the buckets:
 - **Blocker** = would cause a bug, security issue, broken contract or red CI if merged. Request changes if any exist.
+  - User-controlled input (file names, ids, JWT claims, form fields) that reaches a header, storage key, file path, log line or URL without escaping or validation is a Blocker, even when exploitation looks limited today. Today's owner-only link can be shared tomorrow, and an injection is cheap to fix now but expensive to find later. Don't downgrade it because you can't think of the worst attack.
+  - The reverse also holds. A correct change with a hardening opportunity (a concurrency cap, a retry, a stronger test) is a Suggestion, not a Blocker. Before you call something a Blocker, name the input that breaks it *today*.
 - **Suggestion** = real improvement with a concrete benefit (robustness, clarity of a confusing path, missing edge case that's unlikely but plausible).
 - **Nit** = taste or polish; one line, clearly optional.
 
