@@ -1,6 +1,6 @@
 ---
 name: review-changes
-description: Critically review the current changes in this repo (uncommitted work, the branch diff against main, or a named PR/branch/path) and report Blockers, Suggestions and Nits, each tied to a file/function with a concrete risk and fix. Use this whenever the user asks to review, critique, sanity-check or "look over" their changes, asks "is this ready to merge/push?", "anything wrong with this diff?", or wants a second pair of eyes before opening or merging a PR — even if they don't say "code review".
+description: Critically review the current changes in this repo (uncommitted work, the branch diff against main, or a named PR/branch/path) and report Blockers, Suggestions and Nits, each tied to a file/function with a concrete risk and fix. Use this whenever the user asks to review, critique, sanity-check or "look over" their changes, asks "is this ready to merge/push?", "anything wrong with this diff?", asks you to go through a diff and flag bugs, security problems or regressions in it, or wants a second pair of eyes before opening or merging a PR — even if they don't say "code review".
 context: fork
 agent: general-purpose
 allowed-tools: Read, Grep, Glob, Bash(git *), Bash(bun run lint), Bash(bun run typecheck), Bash(bun test*), Bash(bunx biome ci *), Bash(gh api *)
