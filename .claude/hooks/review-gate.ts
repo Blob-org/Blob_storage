@@ -29,7 +29,7 @@ const SKILL_PATH = ".claude/skills/review-changes/SKILL.md";
 const CONFIG_PATH = ".claude/review-gate.json";
 const DEFAULT_SKIP_GLOBS = ["**/*.md", "docs/**"];
 // The gate's own instructions are never "just docs".
-const NEVER_SKIP = [".claude/**", "CLAUDE.md", "AGENTS.md"].map(
+const NEVER_SKIP = [".claude/**", "**/CLAUDE.md", "**/AGENTS.md"].map(
     (g) => new Bun.Glob(g),
 );
 
@@ -388,6 +388,16 @@ async function reviewRepo(
     return null;
 }
 
+/** All the text in a tool response, whether it is a string or an object holding strings. */
+export function responseText(response: unknown): string {
+    if (typeof response === "string") return response;
+    if (Array.isArray(response)) return response.map(responseText).join("\n");
+    if (response && typeof response === "object") {
+        return Object.values(response).map(responseText).join("\n");
+    }
+    return "";
+}
+
 /** Notes the staged tree a review starts from, so restaging during the review doesn't count as reviewed. */
 export async function preReview(
     input: HookInput,
@@ -407,11 +417,7 @@ export async function post(
     const repo = await reviewRepo(input, projectDir);
     if (!repo) return allow;
 
-    const text =
-        typeof input.tool_response === "string"
-            ? input.tool_response
-            : JSON.stringify(input.tool_response ?? "");
-    const verdict = readVerdict(text);
+    const verdict = readVerdict(responseText(input.tool_response));
     if (!verdict) {
         return deny(
             "review-gate: the review returned no Verdict, so the commit gate was not cleared. Run the review-changes skill again with `staged`.",

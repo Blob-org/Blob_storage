@@ -10,6 +10,7 @@ import {
     pre,
     preReview,
     readVerdict,
+    responseText,
     unreviewedCommitReason,
 } from "./review-gate";
 
@@ -137,6 +138,21 @@ describe("readVerdict / maskQuotes", () => {
             ),
         ).toBe("Approve with suggestions");
         expect(readVerdict("no report")).toBeNull();
+    });
+
+    test("finds the report inside an object response", () => {
+        const response = {
+            status: "completed",
+            result: "## Verdict\n**Approve** — fine",
+        };
+        expect(readVerdict(responseText(response))).toBe("Approve");
+        expect(
+            readVerdict(
+                responseText([
+                    { type: "text", text: "## Verdict\n**Request changes**" },
+                ]),
+            ),
+        ).toBe("Request changes");
     });
 
     test("keeps indices in place", () => {
@@ -297,16 +313,20 @@ describe("pre/post against real repos", () => {
     });
 
     test("a directory it can't resolve is blocked, not waved through", async () => {
+        // Checked by message: x.ts is also staged and unreviewed here, which would deny on its own.
         for (const command of [
             "cd $REPO && git commit -m x",
             "cd - && git commit -m x",
             "cd /no/such/dir && git commit -m x",
-            "(cd /tmp && ls) && git commit -m x",
             "pushd /tmp && popd && git commit -m x",
-            "git -c alias.ci=commit ci -m x",
         ]) {
-            expect((await commit(command)).allow).toBe(false);
+            const outcome = await commit(command);
+            expect(outcome.allow ? "" : outcome.message).toContain(
+                "can't tell which repository",
+            );
         }
+        const alias = await commit("git -c alias.ci=commit ci -m x");
+        expect(alias.allow ? "" : alias.message).toContain("not a git alias");
     });
 
     test("repos without the skill are not gated", async () => {
