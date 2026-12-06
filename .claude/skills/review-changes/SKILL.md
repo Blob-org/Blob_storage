@@ -56,6 +56,8 @@ Report failures with the relevant output lines. If a check can't run (missing de
 
 Green CI doesn't cover everything. `scripts/e2e.ts` runs against real S3 and CI never runs it, so a change there breaks silently. Don't run it (it needs live services), but `Grep` it and any other `scripts/` file for each value the diff changes: headers, status codes, error codes, response fields, key formats. A stale assertion there is a Blocker, because the next person to run e2e hits it with no hint of why.
 
+If the diff touches `.claude/hooks/`, also run `bun test ./.claude/hooks`. CI runs it as its own step, because plain `bun test` skips dot-folders.
+
 ## 4. Verify before you claim
 
 Every finding must survive this test: *can I point to the line, and describe a realistic input or call path that goes wrong?* If you suspect something but lack context (e.g. you can't see how a config value is set in production), don't assert it as a bug — list it under "Needs verification" with what exactly should be checked. A confident wrong finding costs the author more time than a missed nit.

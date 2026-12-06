@@ -42,6 +42,7 @@ describe("findCommits", () => {
         expect(dir('cd "../my repo" && git commit -m x')).toBe("/work/my repo");
         expect(dir("cd ~/c; git commit -m x")).toBe("/home/me/c");
         expect(dir("git -C /x/y commit -m x")).toBe("/x/y");
+        expect(dir("git status\ncd ../b\ngit commit -m x")).toBe("/work/b");
         expect(dir('echo "git commit"; cd /x && git commit -m y')).toBe("/x");
     });
 
@@ -81,7 +82,8 @@ describe("unreviewedCommitReason", () => {
             "",
             "-m x",
             '-m "     "',
-            "--amend --no-edit",
+            "--allow-empty -m x",
+            "--no-verify -m x",
             "-s -m x",
             "-sm x",
             "--author who -m x",
@@ -108,6 +110,10 @@ describe("unreviewedCommitReason", () => {
             "--only a.ts",
             "-p",
             "--interactive",
+            "--amend --no-edit",
+            "--pathspec-from-f=list -m x",
+            "--al -m x",
+            "--inter",
             '-m x "         "',
             "-m x '         '",
             '"  " -m x',
@@ -250,6 +256,7 @@ describe("pre/post against real repos", () => {
             "git add x.ts && git commit -m x",
             "git add -A; git commit -m x",
             "git stash pop && git commit -m x",
+            "git --git-dir /o/.git add f && git commit -m x",
             "GIT_INDEX_FILE=/tmp/i git commit -m x",
             "git --git-dir=/o/.git --work-tree=/o commit -m x",
         ]) {
@@ -281,6 +288,33 @@ describe("pre/post against real repos", () => {
         expect(changed.allow).toBe(false);
         expect((await commit("git commit -m x")).allow).toBe(false);
         await git("reset", "-q", "w.ts");
+    });
+
+    test("a rename into docs/ is not a docs-only commit", async () => {
+        await git("reset", "-q");
+        await Bun.write(path.join(repo, "src.ts"), "code\n");
+        await git("add", "src.ts");
+        await git("commit", "-qm", "add src");
+        await $`mkdir -p ${path.join(repo, "docs")}`;
+        await git("mv", "src.ts", "docs/src.md");
+        const outcome = await commit("git commit -m move");
+        expect(outcome.allow).toBe(false);
+        await git("mv", "docs/src.md", "src.ts");
+        await git("reset", "-q");
+    });
+
+    test("a review whose repository can't be found says so", async () => {
+        const outcome = await post(
+            {
+                cwd: root,
+                tool_input: { skill: "review-changes", args: "staged" },
+                tool_response: "## Verdict\n**Approve**",
+            },
+            root,
+        );
+        expect(outcome.allow ? "" : outcome.message).toContain(
+            "couldn't tell which repository",
+        );
     });
 
     test("docs-only commits skip review, but not the gate's own files", async () => {

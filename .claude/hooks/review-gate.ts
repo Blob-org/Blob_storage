@@ -67,7 +67,10 @@ export function maskQuotes(command: string): string {
 // `git [global options] commit`, but not `commit-tree`/`commit-graph`.
 // A word, or a quoted string (blanked by maskQuotes to quote + spaces + quote).
 const WORD = String.raw`(?:"[^"]*"|'[^']*'|[^\s;&|()]+)`;
-const CD = new RegExp(String.raw`(?:^|[;&|(]\s*)(?:cd|pushd)\s+(${WORD})`, "g");
+const CD = new RegExp(
+    String.raw`(?:^|[;&|(\n]\s*)(?:cd|pushd)\s+(${WORD})`,
+    "g",
+);
 // A directory that never exists, so a commit after `popd` is blocked rather than guessed.
 const UNKNOWN_DIR = "/\0unknown-dir";
 
@@ -80,8 +83,11 @@ function subshellClosesBetween(text: string, at: number, end: number): boolean {
     }
     return false;
 }
+// git's global options before a subcommand: `-C dir`, `--git-dir dir`, `--no-pager`, `--x=y`.
+const GIT_GLOBALS = String.raw`(?:\s+(?:-C|-c|--git-dir|--work-tree)\s+${WORD}|\s+--?[\w-]+(?:=${WORD})?)*`;
+// `git [global options] commit`, but not `commit-tree`/`commit-graph`.
 const GIT_COMMIT = new RegExp(
-    String.raw`\bgit((?:\s+(?:-C|-c|--git-dir|--work-tree)\s+${WORD}|\s+--?[\w-]+(?:=${WORD})?)*)\s+commit(?![\w-])`,
+    String.raw`\bgit(${GIT_GLOBALS})\s+commit(?![\w-])`,
 );
 
 export type CommitCall = {
@@ -93,7 +99,7 @@ export type CommitCall = {
 
 // A git command that changes the index (`git add`, `git -C x stash pop`, …).
 const GIT_INDEX_CHANGE = new RegExp(
-    String.raw`\bgit(?:\s+(?:-C|-c)\s+${WORD}|\s+--?[\w-]+(?:=${WORD})?)*\s+(add|rm|mv|restore|reset|checkout|switch|stash|apply|am|cherry-pick|revert|merge|pull|rebase|update-index|read-tree)\b`,
+    String.raw`\bgit${GIT_GLOBALS}\s+(add|rm|mv|restore|reset|checkout|switch|stash|apply|am|cherry-pick|revert|merge|pull|rebase|update-index|read-tree)\b`,
 );
 
 /** Every `git commit` in a shell command, with the directory each runs in and its arguments. */
@@ -183,6 +189,15 @@ const VALUE_OPTIONS = new Set([
     "--trailer",
 ]);
 // Short options that take a value; in a bundle (`-sm msg`) the rest of the bundle or the next word is it.
+// Long options that commit something other than the index.
+const UNSTAGED_OPTIONS = [
+    "all",
+    "include",
+    "only",
+    "patch",
+    "interactive",
+    "pathspec-from-file",
+];
 const SHORT_WITH_VALUE = new Set(["m", "F", "C", "c", "t"]);
 const REDIRECT = /^\d*(?:<<<|<<-?|>>|[<>]&?|&>>?)/;
 
@@ -198,12 +213,14 @@ export function unreviewedCommitReason(args: string): string | null {
             continue;
         }
         if (t === "--") return "it names files after `--`";
-        if (
-            /^--(all|include|only|patch|interactive|pathspec-from-file)(=|$)/.test(
-                t,
-            )
-        ) {
-            return `it uses \`${t}\``;
+        // git accepts any unambiguous prefix of a long option (`--pathspec-from-f`), so match prefixes.
+        const long = /^--([\w-]+)/.exec(t)?.[1];
+        if (long && long.length >= 2) {
+            if ("amend".startsWith(long)) {
+                return `it uses \`${t}\`, which also re-commits the previous commit's changes, and those weren't part of this review. Make a new commit instead`;
+            }
+            if (UNSTAGED_OPTIONS.some((o) => o.startsWith(long)))
+                return `it uses \`${t}\``;
         }
         if (t.startsWith("--")) {
             if (VALUE_OPTIONS.has(t)) i++;
@@ -331,7 +348,9 @@ async function checkCommit(commit: CommitCall): Promise<Outcome> {
     }
 
     const staged = (
-        await $`git -C ${repo} diff --cached --name-only`.quiet().text()
+        await $`git -C ${repo} diff --cached --name-only --no-renames`
+            .quiet()
+            .text()
     )
         .split("\n")
         .filter(Boolean);
@@ -357,6 +376,13 @@ async function checkCommit(commit: CommitCall): Promise<Outcome> {
 }
 
 // --- post: record a passed review ---------------------------------------------------------------
+
+function isStagedReview(input: HookInput): boolean {
+    return (
+        /(^|:)review-changes$/.test(input.tool_input?.skill ?? "") &&
+        /\bstaged\b/.test(input.tool_input?.args ?? "")
+    );
+}
 
 /** The repo a review-changes run is for: `blob_auth:review-changes` is the copy in blob_auth/. */
 async function reviewRepo(
@@ -403,8 +429,9 @@ export async function preReview(
     input: HookInput,
     projectDir: string,
 ): Promise<Outcome> {
+    if (!isStagedReview(input)) return allow;
     const repo = await reviewRepo(input, projectDir);
-    if (!repo) return allow;
+    if (!repo) return allow; // post explains it
     const tree = await stagedTree(repo);
     await Bun.write(path.join(await gitDir(repo), PENDING), `${tree ?? ""}\n`);
     return allow;
@@ -414,8 +441,13 @@ export async function post(
     input: HookInput,
     projectDir: string,
 ): Promise<Outcome> {
+    if (!isStagedReview(input)) return allow;
     const repo = await reviewRepo(input, projectDir);
-    if (!repo) return allow;
+    if (!repo) {
+        return deny(
+            "review-gate: couldn't tell which repository this review was for, so the commit gate was not cleared. Run the repository's scoped skill (e.g. `blob_auth:review-changes staged`) or run it from inside the repository.",
+        );
+    }
 
     const verdict = readVerdict(responseText(input.tool_response));
     if (!verdict) {
