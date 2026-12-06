@@ -104,3 +104,7 @@ bun --hot ./index.ts
 ```
 
 For more information, read the Bun API docs in `node_modules/bun-types/docs/**.mdx`.
+
+## Pre-commit review
+
+Before committing, stage the change and run the `review-changes` skill with the argument `staged`; fix any Blockers it reports first. A hook in `.claude/settings.json` blocks `git commit` until the staged changes have passed that review.

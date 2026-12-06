@@ -14,7 +14,15 @@ The point of this review is to catch what would hurt after merge: real bugs, reg
 
 ## 1. Find what changed
 
-Pick the target from the request; default to everything not yet on `main`:
+**Pre-commit review (`staged`).** If the argument is `staged`, or you were asked to review before a commit, the target is exactly what is about to be committed:
+
+```bash
+git diff --cached --stat; git diff --cached
+```
+
+Review only that diff, but still read the code around it (step 2) and run the checks (step 3). Unstaged edits are not part of the commit, so leave them out. If nothing is staged, say so and stop. A `.claude/hooks/review-gate.ts` hook uses your `## Verdict` line to decide whether the commit may go ahead. Request changes keeps it blocked. Approve and Approve with suggestions let it through. So make sure the verdict reflects the Blockers you found.
+
+Otherwise pick the target from the request; default to everything not yet on `main`:
 
 ```bash
 git status --short

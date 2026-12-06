@@ -32,3 +32,6 @@ jobs:
 
       - name: Test
         run: bun test
+
+      - name: Test the pre-commit review hook
+        run: bun test ./.claude/hooks

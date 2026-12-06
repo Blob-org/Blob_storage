@@ -11,7 +11,8 @@
       "scripts/**",
       "*.json",
       "!package-lock.json",
-      "*.css"
+      "*.css",
+      ".claude/hooks/**"
     ]
   },
   "formatter": {
