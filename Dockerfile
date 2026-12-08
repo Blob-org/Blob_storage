@@ -1,5 +1,9 @@
 FROM oven/bun:1.4.4-alpine
 
+# Pull in Alpine security fixes the base image predates; the Trivy scan
+# fails on fixable HIGH/CRITICAL OS packages.
+RUN apk upgrade --no-cache
+
 WORKDIR /app
 
 # --ignore-scripts skips the "prepare" script (husky), a dev-only git hook setup.
