@@ -12,6 +12,9 @@ export type FileStore = {
     ): Promise<void>;
     // null when the object doesn't exist.
     readJson<T>(key: string): Promise<T | null>;
+    // null when the object doesn't exist.
+    readBytes(key: string): Promise<Uint8Array | null>;
+    exists(key: string): Promise<boolean>;
     // Every key that starts with `prefix`.
     list(prefix: string): Promise<string[]>;
     // Removing a key that doesn't exist is not an error, so a delete that
@@ -43,6 +46,13 @@ export function createS3Store(
         async readJson(key) {
             const file = client.file(key);
             return (await file.exists()) ? file.json() : null;
+        },
+        async readBytes(key) {
+            const file = client.file(key);
+            return (await file.exists()) ? file.bytes() : null;
+        },
+        async exists(key) {
+            return client.file(key).exists();
         },
         async list(prefix) {
             const keys: string[] = [];
@@ -77,6 +87,16 @@ export function createMemoryStore() {
         async readJson(key) {
             const object = objects.get(key);
             return object ? JSON.parse(String(object.data)) : null;
+        },
+        async readBytes(key) {
+            const object = objects.get(key);
+            if (!object) return null;
+            return typeof object.data === "string"
+                ? new TextEncoder().encode(object.data)
+                : object.data;
+        },
+        async exists(key) {
+            return objects.has(key);
         },
         async list(prefix) {
             return [...objects.keys()].filter((key) => key.startsWith(prefix));

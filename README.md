@@ -53,7 +53,7 @@ Bun loads `.env` automatically, and `.env` is ignored by git.
 | `openapi.yaml`, `src/docs.ts` | OpenAPI spec and the `/docs` + `/openapi.json` routes. `src/openapi.test.ts` fails if a route is added or removed without updating the spec. |
 | `src/auth.ts` | `createVerifier(...)`: checks the `Authorization: Bearer` JWT against auth_service's public keys. |
 | `index.html`, `styles.css` | Static "Six things in a row" demo page (a row of six items plus a stack of avatars). |
-| `src/worker.ts` | Web Worker that counts the prime numbers up to a given `limit` and posts back `{ limit, primes, ms }`. Nothing uses it yet. |
+| `src/consumer/` | Checksum consumer for `file.uploaded` events (see [Checksum consumer](#checksum-consumer)). |
 | `src/app.test.ts` | End-to-end tests for upload, download links, size limit, storage errors, token checks, file ownership, CORS and the log lines (captured through the injected logger). Uses the in-memory store and signs its own tokens, so neither S3 nor auth_service needs to run. |
 | `context/summarize.md` | Notes summarizing the work done in this repo so far. |
 | `.husky/`, `.github/workflows/ci.yml` | Git hooks and CI (see [Checks](#checks)). |
@@ -245,13 +245,26 @@ Never logged: the `Authorization` header, cookies, tokens, download URLs (their 
 
 In Docker, `compose.yaml` sets `LOG_LEVEL: info` and rotates the container's logs (`json-file`, 3 × 10 MB). Read them with `docker compose logs -f blob`, or filter with `jq`, e.g. `docker compose logs --no-log-prefix blob | jq 'select(.requestId == "…")'`.
 
-## Using the prime worker
+## Checksum consumer
 
-```ts
-const worker = new Worker(new URL("./worker.ts", import.meta.url));
-worker.onmessage = (e) => console.log(e.data); // { limit, primes, ms }
-worker.postMessage({ limit: 1_000_000 });
-```
+`src/consumer/main.ts` runs as its own process (`bun src/consumer/main.ts`, compose service `checksum`). It reads `file.uploaded` events from Kafka as consumer group `blob-checksum`, re-reads each file's bytes from S3, and compares them with the event's `size` and `sha256`. A match sets the file's `status` to `ready`, a mismatch to `rejected` with `status_reason`. A status only ever moves out of `processing`, so repeats and late events can't undo it.
+
+| Piece | Where | How it works |
+| --- | --- | --- |
+| Idempotency | `processed_events` table, PK `(consumer, event_id)` | Checked before handling, written after success and before the offset commit. A redelivered event is committed and skipped. |
+| Retries | topic `file.uploaded.blob-checksum.retry`, group `blob-checksum-retry` | A failed event is copied there with `attempt` and `retry-at` headers (1s, 2s, 4s… up to 60s), then committed. A separate group waits for `retry-at`, so retries never hold up new events. |
+| Dead letters | topic `file.uploaded.blob-checksum.dlq` | After `CHECKSUM_MAX_ATTEMPTS` (default 5) tries, or at once for a malformed event, the message goes here with `dead-letter-reason` and `source-topic/partition/offset` headers. Its file stays `processing`. |
+| Crashes | | If Kafka or Postgres fails mid-message, nothing is committed and the process exits non-zero. After a restart the message is handled again; the steps above make that safe. |
+
+Environment: `KAFKA_BROKERS` (comma-separated), `DATABASE_URL`, the `S3_*` variables, and optionally `CHECKSUM_MAX_ATTEMPTS`. Every log line carries `consumer`, `eventId` and the upload's `requestId`, so one upload can be followed from the request through the consumer.
+
+| Level | Message | Extra fields |
+| --- | --- | --- |
+| info | `event processed`, `file verified`, `duplicate event skipped`, `file gone before checksum` | `attempt`, `fileId`, `userId` |
+| warn | `file rejected` | `reason`, `size` |
+| warn | `event failed, will retry` | `attempt`, `error` |
+| error | `event dead-lettered` | `attempt`, `reason` |
+| error | `consumer crashed` | `error` |
 
 ## Checks
 
