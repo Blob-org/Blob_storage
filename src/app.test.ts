@@ -11,6 +11,7 @@ import {
 import { startServer } from "./app";
 import { createVerifier, type Verify } from "./auth";
 import { createLogger } from "./log";
+import { createMemoryMetadata } from "./metadata";
 import { createMemoryStore, fileKey } from "./storage";
 
 const ISSUER = "http://auth.test";
@@ -57,10 +58,12 @@ function setup(
     options: { maxUploadBytes?: number; verify?: Verify; level?: string } = {},
 ) {
     const store = createMemoryStore();
+    const metadata = createMemoryMetadata();
     const raw: string[] = [];
     const server = startServer({
         port: 0,
         store,
+        metadata,
         verify: options.verify ?? verify,
         corsOrigin: "http://app.test",
         maxUploadBytes: options.maxUploadBytes,
@@ -77,6 +80,7 @@ function setup(
     return {
         server,
         store,
+        metadata,
         raw,
         lines,
         find,
@@ -106,7 +110,7 @@ function upload(
 }
 
 test("uploads to the store and hands out a signed download URL", async () => {
-    const { server, store, base } = setup();
+    const { server, store, metadata, base } = setup();
     const token = await signToken("user-1");
 
     const payload = new Uint8Array(1024 * 64 + 7);
@@ -132,7 +136,9 @@ test("uploads to the store and hands out a signed download URL", async () => {
     expect(stored?.contentDisposition).toBe(
         "attachment; filename*=UTF-8''sample.bin",
     );
-    expect(store.objects.has(`${key}.json`)).toBe(true);
+    // The record is in the metadata store now, not next to the bytes.
+    expect(store.objects.has(`${key}.json`)).toBe(false);
+    expect(metadata.files.get(uploadBody.id)).toEqual(uploadBody);
 
     const downloadResponse = await fetch(`${base}/download/${uploadBody.id}`, {
         headers: bearer(token),
@@ -146,6 +152,51 @@ test("uploads to the store and hands out a signed download URL", async () => {
     expect(Date.parse(download.expiresAt)).toBeGreaterThan(Date.now());
 
     server.stop(true);
+});
+
+test("an upload queues a file.uploaded event tagged with the request id", async () => {
+    const { metadata, base } = setup();
+    const formData = new FormData();
+    formData.append("file", new File([new Uint8Array([1, 2])], "a.bin"));
+    const response = await fetch(`${base}/upload`, {
+        method: "POST",
+        body: formData,
+        headers: {
+            ...bearer(await signToken("user-1")),
+            "X-Request-Id": "req-42",
+        },
+    });
+    const body = await response.json();
+
+    expect(metadata.outbox).toHaveLength(1);
+    expect(metadata.outbox[0]).toMatchObject({
+        type: "file.uploaded",
+        requestId: "req-42",
+        payload: {
+            fileId: body.id,
+            ownerId: "user-1",
+            sha256: body.sha256,
+            requestId: "req-42",
+        },
+    });
+});
+
+test("an upload whose record can't be written returns 502 and leaves no bytes", async () => {
+    const { store, metadata, base, find } = setup();
+    metadata.insertFile = () => Promise.reject(new Error("db down"));
+
+    const response = await upload(
+        base,
+        new Uint8Array([1]),
+        await signToken("user-1"),
+    );
+
+    expect(response.status).toBe(502);
+    expect(store.objects.size).toBe(0);
+    expect(metadata.outbox).toHaveLength(0);
+    expect(find("storage request failed")).toMatchObject([
+        { operation: "insert", error: "Error: db down" },
+    ]);
 });
 
 test("rejects files over the size limit", async () => {
@@ -163,7 +214,7 @@ test("rejects files over the size limit", async () => {
 });
 
 test("returns 502 when the store is unavailable", async () => {
-    const { server, store, base, find } = setup();
+    const { server, store, metadata, base, find } = setup();
     store.put = () => Promise.reject(new Error("S3 down"));
 
     const response = await upload(
@@ -173,13 +224,13 @@ test("returns 502 when the store is unavailable", async () => {
     );
     expect(response.status).toBe(502);
 
-    store.readJson = () => Promise.reject(new Error("S3 down"));
+    metadata.getFile = () => Promise.reject(new Error("S3 down"));
     const download = await fetch(`${base}/download/${crypto.randomUUID()}`, {
         headers: bearer(await signToken("u")),
     });
     expect(download.status).toBe(502);
 
-    store.list = () => Promise.reject(new Error("S3 down"));
+    metadata.listFiles = () => Promise.reject(new Error("S3 down"));
     const list = await fetch(`${base}/files`, {
         headers: bearer(await signToken("u")),
     });
@@ -386,14 +437,14 @@ test("DELETE /files erases everything the caller owns and nothing else", async (
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ deleted: 2 });
     expect(await store.list(fileKey("user-1", ""))).toEqual([]);
-    expect(await store.list(fileKey("user-2", ""))).toHaveLength(2);
+    expect(await store.list(fileKey("user-2", ""))).toHaveLength(1);
     expect(find("all files deleted")).toMatchObject([
         { count: 2, userId: "user-1" },
     ]);
 });
 
 test("returns 502 when a delete can't reach the store", async () => {
-    const { store, base, find } = setup();
+    const { store, metadata, base, find } = setup();
     const token = await signToken("user-1");
     const { id } = await (
         await upload(base, new Uint8Array([1]), token)
@@ -414,7 +465,7 @@ test("returns 502 when a delete can't reach the store", async () => {
     expect(one.status).toBe(502);
     expect(all.status).toBe(502);
     // The record is still there, so the user can see it and retry.
-    expect(store.objects.has(`${fileKey("user-1", id)}.json`)).toBe(true);
+    expect(metadata.files.has(id)).toBe(true);
     expect(find("erasure incomplete")).toHaveLength(1);
 });
 
@@ -486,8 +537,8 @@ test("generates a request id when it's missing or invalid", async () => {
 });
 
 test("sets X-Request-Id on errors and the fallback page too", async () => {
-    const { server, base, store, find } = setup();
-    store.list = () => Promise.reject(new Error("S3 down"));
+    const { server, base, metadata, find } = setup();
+    metadata.listFiles = () => Promise.reject(new Error("S3 down"));
 
     const failed = await fetch(`${base}/files`, {
         headers: { ...bearer(await signToken("u")), "X-Request-Id": "r1" },
@@ -701,6 +752,7 @@ test("never logs the bearer token or the presigned URL", async () => {
     const server = startServer({
         port: 0,
         store,
+        metadata: createMemoryMetadata(),
         verify,
         log: createLogger({
             service: "blob",

@@ -23,6 +23,8 @@ Bun loads `.env` automatically, and `.env` is ignored by git.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
+| `DATABASE_URL` | **required** | Postgres that holds file records and the event outbox, e.g. `postgres://blob:blob@localhost:5432/blob`. Tables are created at startup. |
+| `KAFKA_BROKERS` | **required** for the relay | Comma-separated Kafka bootstrap servers for `src/relay.ts`, e.g. `localhost:9094`. The API server doesn't use it. |
 | `S3_BUCKET` | **required** | Bucket that holds the files. |
 | `S3_REGION` | — | Bucket region, e.g. `eu-central-1`. |
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | **required** | Access key of the IAM user below. The `AWS_*` names work too. |
@@ -43,6 +45,9 @@ Bun loads `.env` automatically, and `.env` is ignored by git.
 | `src/app.ts` | `Bun.serve()` server exported as `startServer({ port, store, verify, log, corsOrigin, maxUploadBytes, downloadUrlTtl })`. Any unmatched path serves `index.html`. |
 | `src/routes.ts` | Route table for the server: `/styles.css` and the file upload/download API (see below). |
 | `src/log.ts`, `src/requestLog.ts` | JSON line logger (`createLogger`), and the wrapper that gives each request an id and writes its access line (see [Logging](#logging)). |
+| `src/metadata.ts` | File records and the event outbox in Postgres (`createPostgresMetadata`, via `Bun.sql`), the schema (`migrate`), and an in-memory version for tests. |
+| `src/relay.ts`, `src/broker.ts` | The outbox relay (its own process) and the Kafka producer it publishes with (see [Upload events](#upload-events)). |
+| `scripts/backfill-records.ts` | One-off copy of pre-Postgres `<key>.json` records from S3 into the `files` table. |
 | `src/storage.ts` | `FileStore` interface with an S3 implementation (`createS3Store`, using Bun's built-in `S3Client`) and an in-memory one for tests. `fileKey(owner, id)` builds `files/<owner>/<id>`. |
 | `Dockerfile`, `compose.yaml` | Container image and the local Docker stack (see [Run with Docker](#run-with-docker)). |
 | `openapi.yaml`, `src/docs.ts` | OpenAPI spec and the `/docs` + `/openapi.json` routes. `src/openapi.test.ts` fails if a route is added or removed without updating the spec. |
@@ -67,7 +72,7 @@ Full reference with request/response schemas: **http://localhost:3000/docs** (Sw
 
 All three routes need `Authorization: Bearer <access token>` and return `401` without a valid one. If S3 can't be reached they return `502`.
 
-Each upload is stored as two objects: `files/<user>/<id>` (the bytes) and `files/<user>/<id>.json` (the record above). The `sha256` is computed when the file is uploaded. Downloads go straight from S3 to the client, so the server doesn't re-check it; a client can compare it with the downloaded bytes.
+Each upload's bytes are stored in S3 as `files/<user>/<id>`, and its record (the fields above) in the Postgres `files` table. Records written before Postgres were `files/<user>/<id>.json` objects; copy them over once with `bun scripts/backfill-records.ts`. The `sha256` is computed when the file is uploaded. Downloads go straight from S3 to the client, so the server doesn't re-check it; a client can compare it with the downloaded bytes.
 
 ```bash
 TOKEN=$(curl -s -X POST localhost:4000/login -H 'content-type: application/json' \
@@ -77,16 +82,32 @@ URL=$(curl -s -H "Authorization: Bearer $TOKEN" http://localhost:3000/download/<
 curl -OJ "$URL"
 ```
 
+## Upload events
+
+Every upload publishes a `file.uploaded` event to Kafka, so post-upload work runs in other services without slowing the upload down ([ADR 0010](https://github.com/Blob-org/Blob_docs/tree/main/docs/decisions)).
+
+- **Outbox.** `POST /upload` writes the bytes to S3, then the record and the event in **one Postgres transaction** (`files` and `outbox` tables). A record never exists without its event, or the event without its record.
+- **Relay.** `bun src/relay.ts` (the `relay` service in Docker) polls the outbox every 500 ms, sends each event to Kafka with an idempotent producer and `acks=all`, and deletes it once Kafka has it. If Kafka refuses, the event stays and is retried after 1 s, 2 s, 4 s … up to 5 min. Several relays can run at once: `FOR UPDATE SKIP LOCKED` gives each event to one of them. It creates the `file.uploaded` topic at startup if it's missing.
+- **At-least-once.** A relay that crashes after Kafka accepted an event but before deleting it sends it again. Consumers must dedupe on `eventId`.
+
+The message is on topic `file.uploaded`, keyed by file id (so all events for one file are in order on one partition), with headers `event-id`, `event-type` and `request-id`. The value is JSON:
+
+```json
+{"eventId":"…","fileId":"…","ownerId":"42","name":"report.pdf","size":1024,"type":"application/pdf","sha256":"…","createdAt":"2026-12-08T12:00:00.000Z","requestId":"6f1c…"}
+```
+
+`type` is the file's MIME type. `name` is user input: treat it as untrusted. `requestId` is the upload's `X-Request-Id`, so an upload can be followed through every consumer's logs.
+
 ### Run with Docker
 
 Each repo has its own `compose.yaml`. auth_service's stack creates a shared Docker network called `blob-storage`, and this stack joins it, so start auth first:
 
 ```bash
 cd ../Blob_auth && docker compose up -d --build   # http://localhost:4000
-cd ../blob_service && docker compose up -d --build   # http://localhost:3000, S3Mock on :9090
+cd ../blob_service && docker compose up -d --build   # http://localhost:3000, S3Mock :9090, Postgres :5432, Kafka :9094
 ```
 
-auth_service needs `AUTH_PRIVATE_KEY` in its `.env` (see its README). This stack needs no `.env`: the S3 settings are in `compose.yaml`.
+auth_service needs `AUTH_PRIVATE_KEY` in its `.env` (see its README). This stack needs no `.env`: the S3, Postgres and Kafka settings are in `compose.yaml`. To watch events arrive: `docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic file.uploaded --from-beginning --property print.headers=true`.
 
 For the web app, also start [Blob_api_gateway](https://github.com/Blob-org/Blob_api_gateway) and [Blob_frontend](https://github.com/Blob-org/Blob_frontend), then open http://localhost:5173:
 
@@ -208,8 +229,17 @@ Every line has `time` (ISO 8601), `level`, `service` (`"blob"`) and `message`. L
 | error | `erasure incomplete` | `deleted` (records removed before the failure), `userId`. Retry `DELETE /files` to finish. |
 | warn | `auth failed` | `reason`: `missing`, `malformed`, `expired`, `invalid signature`, `wrong audience`, `invalid claims` or `key fetch failed` |
 | error | `public key fetch failed` | `error` (auth_service's JWKS couldn't be loaded) |
-| error | `storage request failed` | `operation` (`put`, `get`, `list` or `delete`), `error` |
+| error | `storage request failed` | `operation` (`put`, `insert`, `get`, `list` or `delete`), `error` |
 | error | `unhandled error` | `error` |
+
+The relay logs with `service` `"blob-relay"`:
+
+| Level | Message | Fields |
+| --- | --- | --- |
+| info | `relay started` | `brokers` |
+| info | `event published` | `eventId`, `eventType`, `requestId` |
+| warn | `event publish failed` | `eventId`, `eventType`, `requestId`, `attempts`, `error` (retried later) |
+| error | `outbox drain failed` | `error` (Postgres unreachable; retried) |
 
 Never logged: the `Authorization` header, cookies, tokens, download URLs (their signature is a credential), S3 keys and query strings.
 
@@ -227,7 +257,7 @@ worker.postMessage({ limit: 1_000_000 });
 
 | Command | What it does |
 | --- | --- |
-| `bun test` | Runs the tests. |
+| `bun test` | Runs the tests. The Postgres and Kafka integration tests (`*.pg.test.ts`, `*.kafka.test.ts`) run only when `TEST_DATABASE_URL` / `TEST_KAFKA_BROKERS` are set, as in CI. `TEST_DATABASE_URL`'s tables are wiped. |
 | `bun run typecheck` | Type-checks with `tsc --noEmit`. |
 | `bun run lint` | Lint and format check with Biome. |
 | `bun run lint:fix` | Same, applying fixes. |
@@ -236,7 +266,7 @@ These run automatically as well:
 
 - **pre-commit** (Husky): `lint-staged` runs Biome on staged files.
 - **pre-push** (Husky): typecheck and tests.
-- **CI** (GitHub Actions, on pushes to `main` and on pull requests): Biome, typecheck and tests.
+- **CI** (GitHub Actions, on pushes to `main` and on pull requests): Biome, typecheck and tests, with Postgres and Kafka service containers for the integration tests.
 
 **Security** (`.github/workflows/security.yml`, on every PR, on push to `main` and weekly):
 

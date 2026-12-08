@@ -207,9 +207,10 @@ if (S3_URL) {
         200,
         (await fetch(key, { method: "HEAD" })).status,
     );
+    // The record lives in Postgres now, not next to the bytes.
     check(
-        "S3 has the record",
-        200,
+        "S3 has no record object",
+        404,
         (await fetch(`${key}.json`, { method: "HEAD" })).status,
     );
 }
