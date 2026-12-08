@@ -247,7 +247,7 @@ In Docker, `compose.yaml` sets `LOG_LEVEL: info` and rotates the container's log
 
 ## Checksum consumer
 
-`src/consumer/main.ts` runs as its own process (`bun src/consumer/main.ts`, compose service `checksum`). It reads `file.uploaded` events from Kafka as consumer group `blob-checksum`, re-reads each file's bytes from S3, and compares them with the event's `size` and `sha256`. A match sets the file's `status` to `ready`, a mismatch to `rejected` with `status_reason`. A status only ever moves out of `processing`, so repeats and late events can't undo it.
+`src/consumer/main.ts` runs as its own process (`bun src/consumer/main.ts`, compose service `checksum`). It reads `file.uploaded` events from Kafka as consumer group `blob-checksum`, re-reads each file's bytes from S3, and compares them with the event's `size` and `sha256`. A match sets the file's `status` (a column on the `files` table) to `ready`, a mismatch to `rejected` with `status_reason`. Uploads start as `processing`; files from before this existed count as `ready`. A status only ever moves out of `processing`, so repeats and late events can't undo it. `GET /files` and `POST /upload` return `status` (and `statusReason` when rejected), and `GET /download/:id` answers 409 for a rejected file.
 
 | Piece | Where | How it works |
 | --- | --- | --- |

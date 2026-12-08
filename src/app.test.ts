@@ -179,6 +179,39 @@ test("an upload queues a file.uploaded event tagged with the request id", async 
             requestId: "req-42",
         },
     });
+    // Status belongs to the record, not to the event.
+    expect(body.status).toBe("processing");
+    expect(metadata.outbox[0]?.payload).not.toHaveProperty("status");
+});
+
+test("a file that failed verification gets no download link", async () => {
+    const { metadata, base } = setup();
+    const token = await signToken("user-1");
+    const uploaded = await (
+        await upload(base, new Uint8Array([1, 2, 3]), token)
+    ).json();
+    await metadata.settleStatus(
+        "user-1",
+        uploaded.id,
+        "rejected",
+        "checksum mismatch",
+    );
+
+    const response = await fetch(`${base}/download/${uploaded.id}`, {
+        headers: bearer(token),
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+        error: "File failed verification",
+    });
+
+    const list = await (
+        await fetch(`${base}/files`, { headers: bearer(token) })
+    ).json();
+    expect(list.files[0]).toMatchObject({
+        status: "rejected",
+        statusReason: "checksum mismatch",
+    });
 });
 
 test("an upload whose record can't be written returns 502 and leaves no bytes", async () => {

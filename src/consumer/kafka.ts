@@ -1,11 +1,11 @@
 import {
-    Admin,
     Consumer,
     type Message,
     Producer,
     stringDeserializers,
     stringSerializers,
 } from "@platformatic/kafka";
+import { ensureTopics } from "../broker";
 import type { Logger } from "../log";
 import type { Delivery } from "./runner";
 
@@ -107,17 +107,7 @@ export async function consumeWithRetries({
     const topics = topicsFor(topic, group);
     const clientId = `blob-${group}`;
 
-    const admin = new Admin({ clientId, bootstrapBrokers: brokers });
-    try {
-        const existing = new Set(await admin.listTopics());
-        const missing = Object.values(topics).filter((t) => !existing.has(t));
-        if (missing.length > 0) {
-            await admin.createTopics({ topics: missing, partitions: 3 });
-            log.info("topics created", { topics: missing });
-        }
-    } finally {
-        await admin.close();
-    }
+    await ensureTopics({ brokers, topics: Object.values(topics) });
 
     const producer = new Producer({
         clientId,

@@ -1,5 +1,9 @@
 import { SQL } from "bun";
 
+// "processing" until the checksum consumer has looked at the bytes, then
+// "ready" or "rejected". Only ever moves out of "processing".
+export type FileStatus = "processing" | "ready" | "rejected";
+
 // The record of an uploaded file. The bytes live in S3; this lives in
 // Postgres, next to the outbox, so both are written in one transaction.
 export type FileRecord = {
@@ -10,12 +14,18 @@ export type FileRecord = {
     type: string;
     sha256: string;
     createdAt: string;
+    status: FileStatus;
+    // Why a file was rejected; only set then.
+    statusReason?: string;
 };
 
 // The body of a file.uploaded event (ADR 0010). `type` is the file's MIME
 // type; the event's own name travels as the routing key. Consumers must
 // treat `name` as untrusted input.
-export type FileUploaded = Omit<FileRecord, "id"> & {
+export type FileUploaded = Omit<
+    FileRecord,
+    "id" | "status" | "statusReason"
+> & {
     eventId: string;
     fileId: string;
     requestId: string;
@@ -41,6 +51,15 @@ export type MetadataStore = {
     deleteFile(ownerId: string, id: string): Promise<boolean>;
     // How many records were removed.
     deleteAllFiles(ownerId: string): Promise<number>;
+    // Moves a file out of "processing". False if there is no such file
+    // still processing (deleted, or already settled), so a repeat or late
+    // event never undoes a final status.
+    settleStatus(
+        ownerId: string,
+        id: string,
+        status: Exclude<FileStatus, "processing">,
+        reason?: string,
+    ): Promise<boolean>;
 };
 
 export type DrainResult = { published: number; failed: number };
@@ -62,7 +81,7 @@ export function uploadedEvent(
     requestId: string,
 ): OutboxEvent {
     const eventId = crypto.randomUUID();
-    const { id: fileId, ...fields } = record;
+    const { id: fileId, status: _s, statusReason: _r, ...fields } = record;
     const payload: FileUploaded = { eventId, fileId, ...fields, requestId };
     return {
         id: eventId,
@@ -99,6 +118,15 @@ CREATE TABLE IF NOT EXISTS outbox (
     last_error text
 );
 CREATE INDEX IF NOT EXISTS outbox_due ON outbox (next_attempt_at);
+
+-- Files from before verification existed count as ready.
+ALTER TABLE files ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'ready';
+ALTER TABLE files ADD COLUMN IF NOT EXISTS status_reason text;
+DO $$ BEGIN
+    ALTER TABLE files ADD CONSTRAINT files_status_check
+        CHECK (status IN ('processing', 'ready', 'rejected'));
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 `;
 
 export async function migrate(sql: SQL) {
@@ -116,6 +144,8 @@ type FileRow = {
     type: string;
     sha256: string;
     created_at: Date;
+    status: FileStatus;
+    status_reason: string | null;
 };
 
 const toRecord = (row: FileRow): FileRecord => ({
@@ -127,6 +157,8 @@ const toRecord = (row: FileRow): FileRecord => ({
     type: row.type,
     sha256: row.sha256,
     createdAt: row.created_at.toISOString(),
+    status: row.status,
+    ...(row.status_reason ? { statusReason: row.status_reason } : {}),
 });
 
 export function createPostgresMetadata(sql: SQL): MetadataStore & Outbox {
@@ -137,10 +169,11 @@ export function createPostgresMetadata(sql: SQL): MetadataStore & Outbox {
             // stored as a jsonb string instead.
             await sql.begin(async (tx) => {
                 await tx`
-                    INSERT INTO files (id, owner_id, name, size, type, sha256, created_at)
+                    INSERT INTO files (id, owner_id, name, size, type, sha256,
+                                       created_at, status)
                     VALUES (${record.id}, ${record.ownerId}, ${record.name},
                             ${record.size}, ${record.type}, ${record.sha256},
-                            ${record.createdAt})`;
+                            ${record.createdAt}, ${record.status})`;
                 await tx`
                     INSERT INTO outbox (id, type, payload, request_id)
                     VALUES (${event.id}, ${event.type},
@@ -169,6 +202,15 @@ export function createPostgresMetadata(sql: SQL): MetadataStore & Outbox {
             const rows = await sql`
                 DELETE FROM files WHERE owner_id = ${ownerId} RETURNING id`;
             return rows.length;
+        },
+        async settleStatus(ownerId, id, status, reason) {
+            const rows = await sql`
+                UPDATE files
+                SET status = ${status}, status_reason = ${reason ?? null}
+                WHERE owner_id = ${ownerId} AND id = ${id}
+                    AND status = 'processing'
+                RETURNING id`;
+            return rows.length > 0;
         },
 
         // The claimed rows stay locked until the transaction ends, so another
@@ -257,6 +299,14 @@ export function createMemoryMetadata() {
                 if (record.ownerId === ownerId && files.delete(id)) count++;
             }
             return count;
+        },
+        async settleStatus(ownerId, id, status, reason) {
+            const record = files.get(id);
+            if (record?.ownerId !== ownerId) return false;
+            if (record.status !== "processing") return false;
+            record.status = status;
+            if (reason) record.statusReason = reason;
+            return true;
         },
         async drain(limit, publish, retryDelayMs) {
             const result: DrainResult = { published: 0, failed: 0 };

@@ -1,21 +1,7 @@
+import type { FileUploaded, MetadataStore } from "../metadata";
 import { type FileStore, fileKey } from "../storage";
-import { type FileUploaded, parseFileUploaded } from "./events";
+import { parseFileUploaded } from "./events";
 import type { Handler } from "./runner";
-
-export type FileStatus = "processing" | "ready" | "rejected";
-
-// Where a file's status lives. `set` only moves a file out of
-// "processing", so a repeat or late event never undoes a final status.
-// Returns false when there is no such file in "processing" (deleted, or
-// already settled).
-export type FileStatusStore = {
-    settle(
-        ownerId: string,
-        fileId: string,
-        status: Exclude<FileStatus, "processing">,
-        reason?: string,
-    ): Promise<boolean>;
-};
 
 // Re-reads the stored bytes and checks them against the size and SHA-256
 // taken at upload. A match marks the file ready, a mismatch rejected. Both
@@ -23,10 +9,10 @@ export type FileStatusStore = {
 // retried.
 export function checksumHandler({
     store,
-    statuses,
+    metadata,
 }: {
     store: FileStore;
-    statuses: FileStatusStore;
+    metadata: Pick<MetadataStore, "settleStatus">;
 }): Handler<FileUploaded> {
     return {
         parse: parseFileUploaded,
@@ -53,7 +39,7 @@ export function checksumHandler({
                 reason = "checksum mismatch";
             }
             const status = reason ? "rejected" : "ready";
-            const settled = await statuses.settle(
+            const settled = await metadata.settleStatus(
                 event.ownerId,
                 event.fileId,
                 status,
@@ -70,27 +56,4 @@ export function checksumHandler({
             }
         },
     };
-}
-
-type MemoryFile = { status: FileStatus; reason?: string };
-
-export function createMemoryStatusStore() {
-    const files = new Map<string, MemoryFile>();
-    const key = (ownerId: string, fileId: string) => `${ownerId}/${fileId}`;
-    const statuses: FileStatusStore & {
-        files: Map<string, MemoryFile>;
-        add(ownerId: string, fileId: string): void;
-    } = {
-        files,
-        add(ownerId, fileId) {
-            files.set(key(ownerId, fileId), { status: "processing" });
-        },
-        async settle(ownerId, fileId, status, reason) {
-            const file = files.get(key(ownerId, fileId));
-            if (file?.status !== "processing") return false;
-            files.set(key(ownerId, fileId), { status, reason });
-            return true;
-        },
-    };
-    return statuses;
 }

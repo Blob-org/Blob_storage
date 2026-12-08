@@ -1,9 +1,14 @@
 import { expect, test } from "bun:test";
 import type { Message } from "@platformatic/kafka";
 import { createLogger } from "../log";
+import {
+    createMemoryMetadata,
+    type FileRecord,
+    type FileUploaded,
+} from "../metadata";
 import { createMemoryStore, fileKey } from "../storage";
-import { checksumHandler, createMemoryStatusStore } from "./checksum";
-import { type FileUploaded, parseFileUploaded } from "./events";
+import { checksumHandler } from "./checksum";
+import { parseFileUploaded } from "./events";
 import { retryDelayMs, toDelivery, topicsFor, waitFor } from "./kafka";
 import {
     createMemoryProcessedEvents,
@@ -31,6 +36,19 @@ function eventBody(overrides: Partial<FileUploaded> = {}) {
         ...overrides,
     };
     return JSON.stringify(event);
+}
+
+function record(): FileRecord {
+    return {
+        id: FILE_ID,
+        ownerId: OWNER,
+        name: "hello.txt",
+        size: BYTES.byteLength,
+        type: "text/plain",
+        sha256: SHA256,
+        createdAt: "2026-12-08T00:00:00.000Z",
+        status: "processing",
+    };
 }
 
 type Outcome = "ack" | "retry" | "deadLetter";
@@ -68,19 +86,22 @@ function logs() {
 async function setup({ bytes = BYTES }: { bytes?: Uint8Array } = {}) {
     const store = createMemoryStore();
     await store.put(fileKey(OWNER, FILE_ID), bytes, { type: "text/plain" });
-    const statuses = createMemoryStatusStore();
-    statuses.add(OWNER, FILE_ID);
+    const metadata = createMemoryMetadata();
+    await metadata.insertFile(record(), "req-1");
     const processed = createMemoryProcessedEvents();
     const { log, lines } = logs();
     const run = createRunner({
         name: "blob-checksum",
         processed,
-        handler: checksumHandler({ store, statuses }),
+        handler: checksumHandler({ store, metadata }),
         log,
         maxAttempts: 3,
     });
-    const status = () => statuses.files.get(`${OWNER}/${FILE_ID}`);
-    return { store, statuses, processed, lines, run, status };
+    const status = () => {
+        const file = metadata.files.get(FILE_ID);
+        return file && { status: file.status, reason: file.statusReason };
+    };
+    return { store, metadata, processed, lines, run, status };
 }
 
 test("marks a file ready when its bytes match the event", async () => {
@@ -123,18 +144,17 @@ test("rejects on a size mismatch", async () => {
 });
 
 test("skips a repeat delivery of the same event", async () => {
-    const { run, statuses, processed, lines } = await setup();
+    const { run, metadata, processed, lines, status } = await setup();
     await run(delivery(eventBody()));
-    // Put the file back so a second run would visibly change it.
-    statuses.add(OWNER, FILE_ID);
+    // Put the file back in processing so a second run would visibly
+    // change it.
+    metadata.files.set(FILE_ID, record());
 
     const repeat = delivery(eventBody(), 2);
     await run(repeat);
 
     expect(repeat.outcomes).toEqual([{ outcome: "ack" }]);
-    expect(statuses.files.get(`${OWNER}/${FILE_ID}`)?.status).toBe(
-        "processing",
-    );
+    expect(status()?.status).toBe("processing");
     expect(processed.ids.size).toBe(1);
     expect(lines.some((l) => l.message === "duplicate event skipped")).toBe(
         true,
@@ -142,11 +162,12 @@ test("skips a repeat delivery of the same event", async () => {
 });
 
 test("never overwrites a settled status", async () => {
-    const statuses = createMemoryStatusStore();
-    statuses.add(OWNER, FILE_ID);
-    expect(await statuses.settle(OWNER, FILE_ID, "rejected", "x")).toBe(true);
-    expect(await statuses.settle(OWNER, FILE_ID, "ready")).toBe(false);
-    expect(statuses.files.get(`${OWNER}/${FILE_ID}`)?.status).toBe("rejected");
+    const { run, metadata, status } = await setup();
+    await metadata.settleStatus(OWNER, FILE_ID, "rejected", "earlier");
+
+    await run(delivery(eventBody()));
+
+    expect(status()).toEqual({ status: "rejected", reason: "earlier" });
 });
 
 test("acks without a status change when the file was deleted", async () => {

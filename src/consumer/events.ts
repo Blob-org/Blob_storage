@@ -1,17 +1,4 @@
-// The file.uploaded event as Blob_storage publishes it (ADR 0010). The body
-// is flat JSON; `type` is the file's MIME type, not the event name, which
-// travels as the broker's routing key.
-export type FileUploaded = {
-    eventId: string;
-    fileId: string;
-    ownerId: string;
-    name: string;
-    size: number;
-    type: string;
-    sha256: string;
-    createdAt: string;
-    requestId?: string;
-};
+import type { FileUploaded } from "../metadata";
 
 const isString = (value: unknown): value is string =>
     typeof value === "string" && value.length > 0;
@@ -36,6 +23,7 @@ export function parseFileUploaded(body: string): FileUploaded {
         "type",
         "sha256",
         "createdAt",
+        "requestId",
     ]) {
         if (!isString(event[field])) {
             throw new InvalidEvent(`missing or empty "${field}"`);
@@ -52,9 +40,6 @@ export function parseFileUploaded(body: string): FileUploaded {
     }
     if (!/^[0-9a-f]{64}$/.test(event.sha256 as string)) {
         throw new InvalidEvent('"sha256" is not a hex SHA-256 digest');
-    }
-    if (event.requestId !== undefined && typeof event.requestId !== "string") {
-        throw new InvalidEvent('"requestId" is not a string');
     }
     return event as FileUploaded;
 }

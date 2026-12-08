@@ -170,6 +170,8 @@ export function createRoutes({
                         .update(bytes)
                         .digest("hex"),
                     createdAt: new Date().toISOString(),
+                    // The checksum consumer settles it (src/consumer).
+                    status: "processing",
                 };
 
                 const key = fileKey(userId, meta.id);
@@ -293,6 +295,20 @@ export function createRoutes({
                         return Response.json(
                             { error: "Not found" },
                             { status: 404 },
+                        );
+                    }
+
+                    // Its bytes didn't match what was uploaded, so the
+                    // link would hand out a corrupt file.
+                    if (meta.status === "rejected") {
+                        ctx.log.info("download refused", {
+                            fileId: id,
+                            userId,
+                            reason: meta.statusReason,
+                        });
+                        return Response.json(
+                            { error: "File failed verification" },
+                            { status: 409 },
                         );
                     }
 
