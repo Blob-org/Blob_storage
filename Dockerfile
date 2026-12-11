@@ -1,4 +1,4 @@
-FROM oven/bun:1.4.4-alpine
+FROM oven/bun:1.4.5-alpine
 
 # Pull in Alpine security fixes the base image predates; the Trivy scan
 # fails on fixable HIGH/CRITICAL OS packages.
