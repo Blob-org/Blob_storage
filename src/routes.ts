@@ -2,24 +2,18 @@ import { join } from "node:path";
 import type { Verify } from "./auth";
 import { docsRoutes } from "./docs";
 import type { Logger } from "./log";
+import type { FileRecord, MetadataStore } from "./metadata";
 import { type Handler, logRoute, type RequestContext } from "./requestLog";
 import { type FileStore, fileKey } from "./storage";
 
-const idPattern = /^[0-9a-f-]{36}$/;
-
-type StoredFile = {
-    id: string;
-    ownerId: string;
-    name: string;
-    size: number;
-    type: string;
-    sha256: string;
-    createdAt: string;
-};
+// Strict, so a malformed id is a 404 rather than a Postgres uuid error.
+const idPattern =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export function createRoutes({
     rootDir,
     store,
+    metadata,
     verify,
     log,
     corsOrigin,
@@ -28,6 +22,7 @@ export function createRoutes({
 }: {
     rootDir: string;
     store: FileStore;
+    metadata: MetadataStore;
     verify: Verify;
     log: Logger;
     corsOrigin: string;
@@ -62,10 +57,13 @@ export function createRoutes({
 
     // Bytes go first and the record last, the reverse of an upload. If a
     // step fails the record is still listed, so the user can retry; a
-    // record never outlives its bytes unnoticed.
-    async function removeFile(key: string) {
+    // record never outlives its bytes unnoticed. The `.json` object is the
+    // record format from before Postgres; removing it is a no-op if absent.
+    async function removeFile(ownerId: string, id: string) {
+        const key = fileKey(ownerId, id);
         await store.remove(key);
         await store.remove(`${key}.json`);
+        await metadata.deleteFile(ownerId, id);
     }
 
     // Runs the handler only for a valid access token, and adds CORS headers
@@ -162,7 +160,7 @@ export function createRoutes({
 
                 const bytes = new Uint8Array(await file.arrayBuffer());
                 const type = file.type || "application/octet-stream";
-                const meta: StoredFile = {
+                const meta: FileRecord = {
                     id: crypto.randomUUID(),
                     ownerId: userId,
                     name: file.name,
@@ -181,12 +179,18 @@ export function createRoutes({
                         // Makes the presigned link download under the real name.
                         contentDisposition: `attachment; filename*=UTF-8''${encodeURIComponent(meta.name)}`,
                     });
-                    // Written last, so a record only exists once its bytes do.
-                    await store.put(`${key}.json`, JSON.stringify(meta), {
-                        type: "application/json",
-                    });
                 } catch (error) {
                     return storageUnavailable(ctx, "put", error);
+                }
+                // Written after the bytes, so a record only exists once its
+                // bytes do. The file.uploaded event goes into the outbox in
+                // the same transaction; the relay sends it to Kafka.
+                try {
+                    await metadata.insertFile(meta, ctx.requestId);
+                } catch (error) {
+                    // Best effort: DELETE /files also sweeps orphaned bytes.
+                    await store.remove(key).catch(() => {});
+                    return storageUnavailable(ctx, "insert", error);
                 }
 
                 ctx.log.info("file uploaded", {
@@ -203,21 +207,12 @@ export function createRoutes({
             OPTIONS: preflight,
             GET: withAuth(async (_request: Request, ctx) => {
                 const { userId } = ctx;
-                let files: StoredFile[];
+                let files: FileRecord[];
                 try {
-                    // fileKey with an empty id is the caller's own prefix,
-                    // so only their records are listed.
-                    const keys = await store.list(fileKey(userId, ""));
-                    const records = await Promise.all(
-                        keys
-                            .filter((key) => key.endsWith(".json"))
-                            .map((key) => store.readJson<StoredFile>(key)),
-                    );
-                    files = records.filter((meta) => meta !== null);
+                    files = await metadata.listFiles(userId);
                 } catch (error) {
                     return storageUnavailable(ctx, "list", error);
                 }
-                files.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
                 ctx.log.debug("files listed", { count: files.length, userId });
                 return Response.json({ files });
             }),
@@ -228,18 +223,13 @@ export function createRoutes({
                 const { userId } = ctx;
                 let deleted = 0;
                 try {
+                    // Every object under the caller's prefix goes: bytes,
+                    // pre-Postgres `.json` records, and orphaned bytes from
+                    // an upload whose record was never written, which are
+                    // personal data too. Records go last, as for one file.
                     const keys = await store.list(fileKey(userId, ""));
-                    const records = keys.filter((key) => key.endsWith(".json"));
-                    const recordSet = new Set(records);
-                    // Orphaned bytes (an upload that failed before its
-                    // record was written) are personal data too.
-                    for (const key of keys) {
-                        if (!recordSet.has(key)) await store.remove(key);
-                    }
-                    for (const key of records) {
-                        await store.remove(key);
-                        deleted++;
-                    }
+                    for (const key of keys) await store.remove(key);
+                    deleted = await metadata.deleteAllFiles(userId);
                 } catch (error) {
                     ctx.log.error("erasure incomplete", { deleted, userId });
                     return storageUnavailable(ctx, "delete", error);
@@ -256,14 +246,12 @@ export function createRoutes({
                     const { userId } = ctx;
                     const { id } = request.params;
                     // As with downloads, someone else's file is a 404.
-                    let meta: StoredFile | null = null;
+                    let meta: FileRecord | null = null;
                     try {
                         if (idPattern.test(id)) {
-                            meta = await store.readJson<StoredFile>(
-                                `${fileKey(userId, id)}.json`,
-                            );
+                            meta = await metadata.getFile(userId, id);
                         }
-                        if (meta) await removeFile(fileKey(userId, id));
+                        if (meta) await removeFile(userId, id);
                     } catch (error) {
                         return storageUnavailable(ctx, "delete", error);
                     }
@@ -290,14 +278,12 @@ export function createRoutes({
                 async (request: Bun.BunRequest<"/download/:id">, ctx) => {
                     const { userId } = ctx;
                     const { id } = request.params;
-                    // Looking only under the caller's own prefix means
-                    // someone else's file looks exactly like a missing one.
-                    let meta: StoredFile | null = null;
+                    // Looking up by owner and id means someone else's file
+                    // looks exactly like a missing one.
+                    let meta: FileRecord | null = null;
                     if (idPattern.test(id)) {
                         try {
-                            meta = await store.readJson<StoredFile>(
-                                `${fileKey(userId, id)}.json`,
-                            );
+                            meta = await metadata.getFile(userId, id);
                         } catch (error) {
                             return storageUnavailable(ctx, "get", error);
                         }

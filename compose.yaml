@@ -1,4 +1,5 @@
-# Local stack: blob_service + a local S3 server.
+# Local stack: blob_service, the outbox relay, Postgres, Kafka and a local
+# S3 server.
 # Needs auth_service's stack running first (cd ../Blob_auth && docker compose up),
 # which creates the shared "blob-storage" network. See README "Run with Docker".
 name: blob-service
@@ -11,10 +12,75 @@ services:
     ports:
       - "9090:9090"
 
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: blob
+      POSTGRES_PASSWORD: blob
+      POSTGRES_DB: blob
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "blob"]
+      interval: 2s
+      retries: 30
+
+  # Single-node Kafka in KRaft mode (no ZooKeeper). Containers use
+  # kafka:9092; your machine uses localhost:9094.
+  kafka:
+    image: apache/kafka:4.4.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      # Topics are created on purpose (the relay creates file.uploaded).
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    ports:
+      - "9094:9094"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 5s
+      retries: 30
+
+  # Moves file.uploaded events from the Postgres outbox to Kafka.
+  relay:
+    build: .
+    command: ["bun", "src/relay.ts"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://blob:blob@postgres:5432/blob
+      KAFKA_BROKERS: kafka:9092
+      LOG_LEVEL: info
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   blob:
     build: .
     depends_on:
-      - s3
+      s3:
+        condition: service_started
+      postgres:
+        condition: service_healthy
     ports:
       - "3000:3000"
     environment:
@@ -26,6 +92,7 @@ services:
       S3_REGION: us-east-1
       S3_ACCESS_KEY_ID: test
       S3_SECRET_ACCESS_KEY: test
+      DATABASE_URL: postgres://blob:blob@postgres:5432/blob
       # Tokens are issued as localhost:4000 (where you log in), but the public
       # keys are fetched from the auth container over the shared network.
       AUTH_ISSUER: http://localhost:4000
@@ -41,6 +108,10 @@ services:
     networks:
       - default
       - blob-storage
+
+volumes:
+  postgres-data:
+  kafka-data:
 
 networks:
   blob-storage:

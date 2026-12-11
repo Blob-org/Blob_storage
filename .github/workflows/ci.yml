@@ -16,6 +16,41 @@ jobs:
     runs-on: ubuntu-latest
     env:
       HUSKY: 0
+      # Turns on the Postgres and Kafka integration tests.
+      TEST_DATABASE_URL: postgres://blob:blob@localhost:5432/blob
+      TEST_KAFKA_BROKERS: localhost:9092
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: blob
+          POSTGRES_PASSWORD: blob
+          POSTGRES_DB: blob
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U blob"
+          --health-interval 2s
+          --health-retries 30
+      kafka:
+        image: apache/kafka:4.4.0
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+        ports:
+          - 9092:9092
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"
+          --health-interval 5s
+          --health-retries 30
     steps:
       - uses: actions/checkout@v7
 

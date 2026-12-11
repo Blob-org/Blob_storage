@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import spec from "../openapi.yaml";
 import { docsRoutes } from "./docs";
 import { createLogger } from "./log";
+import { createMemoryMetadata } from "./metadata";
 import { createRoutes } from "./routes";
 import { createMemoryStore } from "./storage";
 
@@ -12,6 +13,7 @@ const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 const routes = createRoutes({
     rootDir: ".",
     store: createMemoryStore(),
+    metadata: createMemoryMetadata(),
     verify: async () => ({ reason: "missing" }),
     log: createLogger({ service: "blob", write: () => {} }),
     corsOrigin: "http://app.test",

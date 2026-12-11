@@ -3,6 +3,7 @@ import { S3Client } from "bun";
 import { createRemoteJWKSet } from "jose";
 import { createVerifier, type Verify } from "./auth";
 import { createLogger, type Logger } from "./log";
+import { type MetadataStore, metadataFromEnv, migrate } from "./metadata";
 import { withRequestLog } from "./requestLog";
 import { createRoutes } from "./routes";
 import { createS3Store, type FileStore } from "./storage";
@@ -43,6 +44,7 @@ const numberFromEnv = (name: string, fallback: number) =>
 export function startServer({
     port = 3000,
     store = storeFromEnv(),
+    metadata = metadataFromEnv().metadata,
     verify = verifierFromEnv(),
     corsOrigin = process.env.CORS_ORIGIN ?? "http://localhost:5173",
     maxUploadBytes = numberFromEnv("MAX_UPLOAD_BYTES", 25 * 1024 * 1024),
@@ -51,6 +53,7 @@ export function startServer({
 }: {
     port?: number;
     store?: FileStore;
+    metadata?: MetadataStore;
     verify?: Verify;
     corsOrigin?: string;
     maxUploadBytes?: number;
@@ -64,6 +67,7 @@ export function startServer({
         routes: createRoutes({
             rootDir,
             store,
+            metadata,
             verify,
             log,
             corsOrigin,
@@ -90,6 +94,8 @@ export function startServer({
 
 if (import.meta.main) {
     const log = createLogger({ service: "blob" });
-    const server = startServer({ log });
+    const { sql, metadata } = metadataFromEnv();
+    await migrate(sql);
+    const server = startServer({ log, metadata });
     log.info("listening", { port: server.port });
 }
