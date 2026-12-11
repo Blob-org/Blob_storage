@@ -27,6 +27,6 @@
   "type": "module",
   "dependencies": {
     "@platformatic/kafka": "^2.21.0",
-    "jose": "^6.2.12"
+    "jose": "^6.2.18"
   }
 }
