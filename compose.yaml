@@ -109,6 +109,35 @@ services:
       - default
       - blob-storage
 
+  # Verifies uploaded files and settles their status (README "Checksum
+  # consumer"). Exits on a broker or database error; restart resumes from
+  # the last committed offset.
+  checksum:
+    build: .
+    command: ["bun", "src/consumer/main.ts"]
+    restart: unless-stopped
+    depends_on:
+      s3:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      S3_ENDPOINT: http://s3:9090
+      S3_BUCKET: blobs
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY_ID: test
+      S3_SECRET_ACCESS_KEY: test
+      KAFKA_BROKERS: kafka:9092
+      DATABASE_URL: postgres://blob:blob@postgres:5432/blob
+      LOG_LEVEL: info
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   postgres-data:
   kafka-data:

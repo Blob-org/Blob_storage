@@ -12,6 +12,10 @@ export type FileStore = {
     ): Promise<void>;
     // null when the object doesn't exist.
     readJson<T>(key: string): Promise<T | null>;
+    // SHA-256 (hex) and size of an object, read as a stream so large files
+    // never sit in memory whole. null when the object doesn't exist.
+    hash(key: string): Promise<{ sha256: string; size: number } | null>;
+    exists(key: string): Promise<boolean>;
     // Every key that starts with `prefix`.
     list(prefix: string): Promise<string[]>;
     // Removing a key that doesn't exist is not an error, so a delete that
@@ -44,6 +48,14 @@ export function createS3Store(
             const file = client.file(key);
             return (await file.exists()) ? file.json() : null;
         },
+        async hash(key) {
+            const file = client.file(key);
+            if (!(await file.exists())) return null;
+            return hashStream(file.stream());
+        },
+        async exists(key) {
+            return client.file(key).exists();
+        },
         async list(prefix) {
             const keys: string[] = [];
             let continuationToken: string | undefined;
@@ -65,6 +77,21 @@ export function createS3Store(
     };
 }
 
+export async function hashStream(
+    stream: ReadableStream<Uint8Array>,
+): Promise<{ sha256: string; size: number }> {
+    const hasher = new Bun.CryptoHasher("sha256");
+    let size = 0;
+    const reader = stream.getReader();
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        hasher.update(value);
+        size += value.byteLength;
+    }
+    return { sha256: hasher.digest("hex"), size };
+}
+
 type MemoryObject = PutOptions & { data: Uint8Array | string };
 
 export function createMemoryStore() {
@@ -77,6 +104,19 @@ export function createMemoryStore() {
         async readJson(key) {
             const object = objects.get(key);
             return object ? JSON.parse(String(object.data)) : null;
+        },
+        async hash(key) {
+            const object = objects.get(key);
+            if (!object) return null;
+            const hasher = new Bun.CryptoHasher("sha256").update(object.data);
+            const size =
+                typeof object.data === "string"
+                    ? Buffer.byteLength(object.data)
+                    : object.data.byteLength;
+            return { sha256: hasher.digest("hex"), size };
+        },
+        async exists(key) {
+            return objects.has(key);
         },
         async list(prefix) {
             return [...objects.keys()].filter((key) => key.startsWith(prefix));

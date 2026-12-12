@@ -179,6 +179,14 @@ paths:
                 $ref: "#/components/schemas/Error"
               example:
                 error: Not found
+        "409":
+          description: The file failed verification (`status` is `rejected`), so no link is issued.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: File failed verification
         "502":
           $ref: "#/components/responses/StorageUnavailable"
 
@@ -211,7 +219,7 @@ components:
   schemas:
     StoredFile:
       type: object
-      required: [id, ownerId, name, size, type, sha256, createdAt]
+      required: [id, ownerId, name, size, type, sha256, createdAt, status]
       properties:
         id:
           type: string
@@ -236,6 +244,18 @@ components:
         createdAt:
           type: string
           format: date-time
+        status:
+          type: string
+          enum: [processing, ready, rejected]
+          description: >-
+            `processing` right after upload, until the stored bytes have been
+            checked against `size` and `sha256` in the background. Then
+            `ready`, or `rejected` if they don't match (no download link is
+            issued for a rejected file).
+        statusReason:
+          type: string
+          description: Why the file was rejected. Only present when `status` is `rejected`.
+          example: checksum mismatch
 
     DownloadLink:
       type: object

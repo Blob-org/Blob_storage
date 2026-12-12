@@ -41,6 +41,33 @@ const record = (ownerId = "user-1", at = new Date()): FileRecord => ({
     type: "text/plain",
     sha256: "ab".repeat(32),
     createdAt: at.toISOString(),
+    status: "processing",
+});
+
+pgTest("settles a status once, and only from processing", async () => {
+    const file = record();
+    await metadata.insertFile(file, "req-1");
+    expect((await metadata.getFile("user-1", file.id))?.status).toBe(
+        "processing",
+    );
+
+    expect(
+        await metadata.settleStatus(
+            "user-1",
+            file.id,
+            "rejected",
+            "checksum mismatch",
+        ),
+    ).toBe(true);
+    expect(await metadata.settleStatus("user-1", file.id, "ready")).toBe(false);
+    expect(await metadata.settleStatus("user-2", file.id, "ready")).toBe(false);
+    expect(await metadata.getFile("user-1", file.id)).toMatchObject({
+        status: "rejected",
+        statusReason: "checksum mismatch",
+    });
+
+    await metadata.deleteFile("user-1", file.id);
+    expect(await metadata.settleStatus("user-1", file.id, "ready")).toBe(false);
 });
 
 pgTest("a file record and its event are written together", async () => {
