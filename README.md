@@ -32,6 +32,11 @@ Bun loads `.env` automatically, and `.env` is ignored by git.
 | `S3_PUBLIC_ENDPOINT` | `S3_ENDPOINT` | Address that clients use to reach S3, if it differs from the server's (Docker). Download links are signed for it. |
 | `MAX_UPLOAD_BYTES` | `26214400` (25 MB) | Larger uploads get `413`. |
 | `DOWNLOAD_URL_TTL` | `300` | Seconds a download link stays valid. |
+| `MAX_MULTIPART_BYTES` | `5368709120` (5 GiB) | Largest file for a direct-to-S3 multipart upload; larger gets `413`. |
+| `MAX_OPEN_UPLOADS` | `5` | Multipart uploads one user may have open at once; more gets `429`. |
+| `PART_URL_TTL` | `900` | Seconds a presigned part URL stays valid. |
+| `UPLOAD_TTL` | `86400` | Seconds a multipart upload may stay open before it expires (`410`). |
+| `UPLOAD_SWEEP_INTERVAL` | `600` | Seconds between sweeps that abort expired multipart uploads and free their parts. |
 | `AUTH_ISSUER` | `http://localhost:4000` | Expected `iss` of access tokens. |
 | `AUTH_JWKS_URL` | `$AUTH_ISSUER/.well-known/jwks.json` | Where the public keys are fetched from (cached). |
 | `AUTH_AUDIENCE` | `blob_storage` | Expected `aud` of access tokens. |
@@ -65,14 +70,24 @@ Full reference with request/response schemas: **http://localhost:3000/docs** (Sw
 | Method & path | Description |
 | --- | --- |
 | `POST /upload` | Multipart form with a `file` field. Stores the file in S3 as owned by the token's user. Returns `{ id, ownerId, name, size, type, sha256, createdAt }`. `413` if the file is over `MAX_UPLOAD_BYTES`. |
+| `POST /uploads` | Starts a direct-to-S3 multipart upload for a file over `MAX_UPLOAD_BYTES`: JSON `{ name, size, type, sha256 }`. Returns `{ id, fileId, partSize, partCount, expiresAt, ... }`. `400` with `maxUploadBytes` for smaller files. |
+| `POST /uploads/:id/parts` | JSON `{ partNumbers }` (up to 100). Returns a presigned S3 `PUT` URL per part, signed for that part's exact size. |
+| `GET /uploads` | The caller's open uploads, so any device can resume one. |
+| `GET /uploads/:id/parts` | The parts S3 already holds, for resuming. |
+| `POST /uploads/:id/complete` | Joins the parts S3 holds, checks the size, and writes the record and its `file.uploaded` event like `POST /upload`. Safe to retry. |
+| `DELETE /uploads/:id` | Aborts the upload and frees its parts. |
 | `GET /files` | Returns `{ files: [...] }`: every file the caller uploaded (same fields as the upload response), newest first. |
 | `GET /download/:id` | Returns `{ url, expiresAt, name, size, type, sha256 }`, where `url` is a presigned S3 link that downloads the file and expires after `DOWNLOAD_URL_TTL` seconds. `404` if the id is unknown or the file belongs to another user. |
 | `DELETE /files/:id` | Permanently removes the file and its record (`204`). Earlier download links stop working. `404` if the id is unknown or the file belongs to another user. |
 | `DELETE /files` | Erases every file the caller owns, for GDPR's right to erasure, and returns `{ deleted }`. auth_service calls it with the user's token when an account is deleted. Safe to retry. |
 
-All three routes need `Authorization: Bearer <access token>` and return `401` without a valid one. If S3 can't be reached they return `502`.
+All these routes need `Authorization: Bearer <access token>` and return `401` without a valid one. If S3 can't be reached they return `502`.
 
-Each upload's bytes are stored in S3 as `files/<user>/<id>`, and its record (the fields above) in the Postgres `files` table. Records written before Postgres were `files/<user>/<id>.json` objects; copy them over once with `bun scripts/backfill-records.ts`. The `sha256` is computed when the file is uploaded. Downloads go straight from S3 to the client, so the server doesn't re-check it; a client can compare it with the downloaded bytes.
+Each upload's bytes are stored in S3 as `files/<user>/<id>`, and its record (the fields above) in the Postgres `files` table. Records written before Postgres were `files/<user>/<id>.json` objects; copy them over once with `bun scripts/backfill-records.ts`. The `sha256` is computed when the file is uploaded; for a multipart upload the browser sends it and the checksum consumer verifies it. Downloads go straight from S3 to the client, so the server doesn't re-check it; a client can compare it with the downloaded bytes.
+
+### Multipart uploads (ADR 0012)
+
+Files over `MAX_UPLOAD_BYTES` skip this server: the browser asks `POST /uploads` to start one, gets presigned part URLs, `PUT`s each part straight to S3 and keeps the `ETag` S3 answers with, then calls complete. Upload rows live in the Postgres `uploads` table. Multipart calls use the AWS SDK (Bun's `S3Client` can't do multipart), configured from the same `S3_*` variables; part URLs are signed for `S3_PUBLIC_ENDPOINT` like download links. The bucket needs a CORS rule that allows `PUT` from the app's origins and exposes `ETag`. A sweeper in the server aborts uploads left open past `UPLOAD_TTL`; also add an S3 lifecycle rule that aborts incomplete multipart uploads after 2 days, as a backstop.
 
 ```bash
 TOKEN=$(curl -s -X POST localhost:4000/login -H 'content-type: application/json' \

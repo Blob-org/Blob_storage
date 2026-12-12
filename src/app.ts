@@ -3,10 +3,17 @@ import { S3Client } from "bun";
 import { createRemoteJWKSet } from "jose";
 import { createVerifier, type Verify } from "./auth";
 import { createLogger, type Logger } from "./log";
-import { type MetadataStore, metadataFromEnv, migrate } from "./metadata";
+import {
+    type MetadataStore,
+    metadataFromEnv,
+    migrate,
+    type UploadStore,
+} from "./metadata";
+import { type MultipartStore, multipartFromEnv } from "./multipart";
 import { withRequestLog } from "./requestLog";
 import { createRoutes } from "./routes";
 import { createS3Store, type FileStore } from "./storage";
+import { startSweeper } from "./sweeper";
 
 const rootDir = join(import.meta.dir, "..");
 
@@ -49,15 +56,27 @@ export function startServer({
     corsOrigin = process.env.CORS_ORIGIN ?? "http://localhost:5173",
     maxUploadBytes = numberFromEnv("MAX_UPLOAD_BYTES", 25 * 1024 * 1024),
     downloadUrlTtl = numberFromEnv("DOWNLOAD_URL_TTL", 300),
+    multipart = multipartFromEnv(),
+    maxMultipartBytes = numberFromEnv("MAX_MULTIPART_BYTES", 5 * 1024 ** 3),
+    maxOpenUploads = numberFromEnv("MAX_OPEN_UPLOADS", 5),
+    partUrlTtl = numberFromEnv("PART_URL_TTL", 15 * 60),
+    uploadTtl = numberFromEnv("UPLOAD_TTL", 24 * 60 * 60),
+    minPartSize,
     log = createLogger({ service: "blob" }),
 }: {
     port?: number;
     store?: FileStore;
-    metadata?: MetadataStore;
+    metadata?: MetadataStore & UploadStore;
     verify?: Verify;
     corsOrigin?: string;
     maxUploadBytes?: number;
     downloadUrlTtl?: number;
+    multipart?: MultipartStore;
+    maxMultipartBytes?: number;
+    maxOpenUploads?: number;
+    partUrlTtl?: number;
+    uploadTtl?: number;
+    minPartSize?: number;
     log?: Logger;
 } = {}) {
     return Bun.serve({
@@ -73,6 +92,14 @@ export function startServer({
             corsOrigin,
             maxUploadBytes,
             downloadUrlTtl,
+            multipart,
+            uploadLimits: {
+                maxMultipartBytes,
+                maxOpenUploads,
+                partUrlTtl,
+                uploadTtl,
+                minPartSize,
+            },
         }),
 
         // Everything else gets the upload page.
@@ -96,6 +123,13 @@ if (import.meta.main) {
     const log = createLogger({ service: "blob" });
     const { sql, metadata } = metadataFromEnv();
     await migrate(sql);
-    const server = startServer({ log, metadata });
+    const multipart = multipartFromEnv();
+    const server = startServer({ log, metadata, multipart });
     log.info("listening", { port: server.port });
+    startSweeper({
+        metadata,
+        multipart,
+        log,
+        intervalMs: numberFromEnv("UPLOAD_SWEEP_INTERVAL", 600) * 1000,
+    });
 }

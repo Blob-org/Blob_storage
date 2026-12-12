@@ -12,6 +12,7 @@ import { startServer } from "./app";
 import { createVerifier, type Verify } from "./auth";
 import { createLogger } from "./log";
 import { createMemoryMetadata } from "./metadata";
+import { createMemoryMultipart } from "./multipart";
 import { createMemoryStore, fileKey } from "./storage";
 
 const ISSUER = "http://auth.test";
@@ -64,6 +65,7 @@ function setup(
         port: 0,
         store,
         metadata,
+        multipart: createMemoryMultipart(),
         verify: options.verify ?? verify,
         corsOrigin: "http://app.test",
         maxUploadBytes: options.maxUploadBytes,
@@ -786,6 +788,7 @@ test("never logs the bearer token or the presigned URL", async () => {
         port: 0,
         store,
         metadata: createMemoryMetadata(),
+        multipart: createMemoryMultipart(),
         verify,
         log: createLogger({
             service: "blob",
