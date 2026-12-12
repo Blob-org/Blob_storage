@@ -20,22 +20,19 @@ export function checksumHandler({
         requestId: (event) => event.requestId,
         async handle(event, log) {
             const fields = { fileId: event.fileId, userId: event.ownerId };
-            const bytes = await store.readBytes(
+            const actual = await store.hash(
                 fileKey(event.ownerId, event.fileId),
             );
-            if (!bytes) {
+            if (!actual) {
                 // Deleted before we got to it. Nothing left to check.
                 log.info("file gone before checksum", fields);
                 return;
             }
 
-            const sha256 = new Bun.CryptoHasher("sha256")
-                .update(bytes)
-                .digest("hex");
             let reason: string | undefined;
-            if (bytes.byteLength !== event.size) {
+            if (actual.size !== event.size) {
                 reason = "size mismatch";
-            } else if (sha256 !== event.sha256) {
+            } else if (actual.sha256 !== event.sha256) {
                 reason = "checksum mismatch";
             }
             const status = reason ? "rejected" : "ready";
@@ -49,7 +46,7 @@ export function checksumHandler({
                 log.warn("file rejected", {
                     ...fields,
                     reason,
-                    size: bytes.byteLength,
+                    size: actual.size,
                 });
             } else {
                 log.info("file verified", { ...fields, settled });

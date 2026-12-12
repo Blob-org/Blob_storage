@@ -184,7 +184,7 @@ test("acks without a status change when the file was deleted", async () => {
 
 test("retries a failing event, then dead-letters it after maxAttempts", async () => {
     const { run, store, status, processed } = await setup();
-    store.readBytes = async () => {
+    store.hash = async () => {
         throw new Error("S3 down");
     };
 

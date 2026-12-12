@@ -60,14 +60,14 @@ kafkaTest(
         }
         // The second file's first read fails, so it has to go round the
         // retry topic.
-        const readBytes = store.readBytes;
+        const hash = store.hash;
         let failed = false;
-        store.readBytes = async (key) => {
+        store.hash = async (key) => {
             if (key === fileKey("u1", ids[1] as string) && !failed) {
                 failed = true;
                 throw new Error("S3 blip");
             }
-            return readBytes(key);
+            return hash(key);
         };
 
         const run = createRunner({
