@@ -98,9 +98,14 @@ export function createUploadHandlers({
     async function initiate(request: Request, ctx: Ctx) {
         const { userId } = ctx;
         const body = await readJson(request);
-        const reject = (reason: string, error: string, status = 400) => {
+        const reject = (
+            reason: string,
+            error: string,
+            status = 400,
+            code?: string,
+        ) => {
             ctx.log.warn("upload rejected", { reason, userId });
-            return json({ error }, status);
+            return json(code ? { error, code } : { error }, status);
         };
         if (!body) return reject("bad body", "Expected a JSON object");
 
@@ -156,6 +161,7 @@ export function createUploadHandlers({
                 "too many open uploads",
                 `At most ${limits.maxOpenUploads} uploads can be open at once`,
                 429,
+                "too_many_uploads",
             );
         }
 
@@ -205,6 +211,7 @@ export function createUploadHandlers({
                 "too many open uploads",
                 `At most ${limits.maxOpenUploads} uploads can be open at once`,
                 429,
+                "too_many_uploads",
             );
         }
         ctx.log.info("upload started", {

@@ -325,7 +325,9 @@ test("at most maxOpenUploads uploads are open per user", async () => {
     const body = { name: "a.bin", size: 12, sha256: "a".repeat(64) };
     expect((await call("u1", "POST", "/uploads", body)).status).toBe(200);
     expect((await call("u1", "POST", "/uploads", body)).status).toBe(200);
-    expect((await call("u1", "POST", "/uploads", body)).status).toBe(429);
+    const third = await call("u1", "POST", "/uploads", body);
+    expect(third.status).toBe(429);
+    expect(third.body.code).toBe("too_many_uploads");
     expect((await call("u2", "POST", "/uploads", body)).status).toBe(200);
 });
 
