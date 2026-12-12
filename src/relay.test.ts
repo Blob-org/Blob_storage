@@ -16,6 +16,7 @@ const record = (id = crypto.randomUUID()): FileRecord => ({
     type: "text/plain",
     sha256: "ab".repeat(32),
     createdAt: new Date().toISOString(),
+    status: "processing",
 });
 
 function logs() {
