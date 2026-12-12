@@ -9,6 +9,7 @@ import { type FileStore, fileKey } from "./storage";
 import {
     contentDisposition,
     createUploadHandlers,
+    quotaExceeded,
     type UploadLimits,
 } from "./uploads";
 
@@ -173,6 +174,25 @@ export function createRoutes({
                         },
                         { status: 413 },
                     );
+                }
+
+                // Not atomic with the insert below: parallel small uploads
+                // can pass it together, by at most one file each. Multipart
+                // uploads, where the large bytes are, are checked atomically.
+                let used: number;
+                try {
+                    used = await metadata.usedBytes(userId);
+                } catch (error) {
+                    return storageUnavailable(ctx, "usage", error);
+                }
+                if (used + file.size > uploadLimits.maxUserBytes) {
+                    ctx.log.warn("upload rejected", {
+                        reason: "quota exceeded",
+                        size: file.size,
+                        usedBytes: used,
+                        userId,
+                    });
+                    return quotaExceeded(used, uploadLimits.maxUserBytes);
                 }
 
                 const bytes = new Uint8Array(await file.arrayBuffer());

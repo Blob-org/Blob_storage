@@ -55,13 +55,24 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "413":
-          description: The file is larger than `MAX_UPLOAD_BYTES`.
+          description: |
+            The file is larger than `MAX_UPLOAD_BYTES`, or storing it would
+            take the caller past `MAX_USER_BYTES` (code `quota_exceeded`,
+            with `usedBytes` and `maxUserBytes`).
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
-              example:
-                error: File is larger than 26214400 bytes
+              examples:
+                tooLarge:
+                  value:
+                    error: File is larger than 26214400 bytes
+                quota:
+                  value:
+                    error: Storage quota exceeded
+                    code: quota_exceeded
+                    usedBytes: 10737418000
+                    maxUserBytes: 10737418240
         "502":
           $ref: "#/components/responses/StorageUnavailable"
 
@@ -139,7 +150,12 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "413":
-          description: Larger than `MAX_MULTIPART_BYTES` (default 5 GiB). Carries `maxMultipartBytes`.
+          description: |
+            Larger than `MAX_MULTIPART_BYTES` (default 5 GiB), carrying
+            `maxMultipartBytes`; or the caller's stored files plus open
+            uploads plus this one would pass `MAX_USER_BYTES` (default
+            10 GiB), with code `quota_exceeded`, `usedBytes` and
+            `maxUserBytes`.
           content:
             application/json:
               schema:

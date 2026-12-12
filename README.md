@@ -34,6 +34,7 @@ Bun loads `.env` automatically, and `.env` is ignored by git.
 | `DOWNLOAD_URL_TTL` | `300` | Seconds a download link stays valid. |
 | `MAX_MULTIPART_BYTES` | `5368709120` (5 GiB) | Largest file for a direct-to-S3 multipart upload; larger gets `413`. |
 | `MAX_OPEN_UPLOADS` | `5` | Multipart uploads one user may have open at once; more gets `429`. |
+| `MAX_USER_BYTES` | `10737418240` (10 GiB) | Total bytes one user may store: every file record plus open multipart uploads at their declared size. An upload that would pass it gets `413` with code `quota_exceeded`, `usedBytes` and `maxUserBytes`. Checked atomically for multipart uploads; parallel small form uploads can overshoot by at most one file each. |
 | `PART_URL_TTL` | `900` | Seconds a presigned part URL stays valid. |
 | `UPLOAD_TTL` | `86400` | Seconds a multipart upload may stay open before it expires (`410`). |
 | `UPLOAD_SWEEP_INTERVAL` | `600` | Seconds between sweeps that abort expired multipart uploads and free their parts. |
@@ -163,7 +164,13 @@ One-time setup in the AWS console:
      "Statement": [
        {
          "Effect": "Allow",
-         "Action": ["s3:PutObject", "s3:GetObject"],
+         "Action": [
+           "s3:PutObject",
+           "s3:GetObject",
+           "s3:DeleteObject",
+           "s3:AbortMultipartUpload",
+           "s3:ListMultipartUploadParts"
+         ],
          "Resource": "arn:aws:s3:::<bucket>/files/*"
        },
        {
@@ -171,10 +178,26 @@ One-time setup in the AWS console:
          "Action": "s3:ListBucket",
          "Resource": "arn:aws:s3:::<bucket>",
          "Condition": { "StringLike": { "s3:prefix": "files/*" } }
+       },
+       {
+         "Effect": "Allow",
+         "Action": "s3:ListBucketMultipartUploads",
+         "Resource": "arn:aws:s3:::<bucket>"
        }
      ]
    }
    ```
+   | Permission | Used by |
+   | --- | --- |
+   | `s3:PutObject` | `POST /upload`, and starting, uploading parts of and completing a multipart upload (the presigned part URLs only work if the signer may `PutObject`). |
+   | `s3:GetObject` | Download links, the checksum consumer, and checking an object's size or existence. |
+   | `s3:DeleteObject` | `DELETE /files/:id`, `DELETE /files` (account erasure), and removing a multipart object whose size doesn't match. |
+   | `s3:AbortMultipartUpload` | `DELETE /uploads/:id`, the expiry sweeper and erasure. |
+   | `s3:ListMultipartUploadParts` | Completing and resuming an upload (`GET /uploads/:id/parts`): the part list comes from S3, not the client. |
+   | `s3:ListBucket` on `files/*` | `GET /files` and erasure list the caller's prefix. |
+   | `s3:ListBucketMultipartUploads` | Erasure aborts every open upload under the user's prefix, including ones no row knows about. |
+
+   No bucket settings and nothing outside `files/`. `scripts/configure-bucket.ts` needs `s3:PutBucketCORS` and `s3:PutLifecycleConfiguration`; run it once as an admin, never with the service's key.
 3. On that user, **Security credentials → Create access key**, then put the values in `.env`:
    ```bash
    S3_BUCKET=blob-storage-you

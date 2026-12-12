@@ -56,7 +56,12 @@ function signToken(
 type LogLine = Record<string, unknown> & { message: string };
 
 function setup(
-    options: { maxUploadBytes?: number; verify?: Verify; level?: string } = {},
+    options: {
+        maxUploadBytes?: number;
+        maxUserBytes?: number;
+        verify?: Verify;
+        level?: string;
+    } = {},
 ) {
     const store = createMemoryStore();
     const metadata = createMemoryMetadata();
@@ -69,6 +74,7 @@ function setup(
         verify: options.verify ?? verify,
         corsOrigin: "http://app.test",
         maxUploadBytes: options.maxUploadBytes,
+        maxUserBytes: options.maxUserBytes,
         log: createLogger({
             service: "blob",
             level: options.level ?? "debug",
@@ -246,6 +252,31 @@ test("rejects files over the size limit", async () => {
     expect(store.objects.size).toBe(0);
 
     server.stop(true);
+});
+
+test("refuses an upload that would take the user past their quota", async () => {
+    const { store, base, find } = setup({ maxUserBytes: 20 });
+    const token = await signToken("user-q");
+
+    expect((await upload(base, new Uint8Array(12), token)).status).toBe(200);
+    const over = await upload(base, new Uint8Array(9), token);
+    expect(over.status).toBe(413);
+    expect(await over.json()).toMatchObject({
+        code: "quota_exceeded",
+        usedBytes: 12,
+        maxUserBytes: 20,
+    });
+    expect(store.objects.size).toBe(1);
+    expect(find("upload rejected").at(-1)).toMatchObject({
+        reason: "quota exceeded",
+        usedBytes: 12,
+    });
+    // Exactly at the quota is fine, and other users have their own.
+    expect((await upload(base, new Uint8Array(8), token)).status).toBe(200);
+    expect(
+        (await upload(base, new Uint8Array(9), await signToken("other")))
+            .status,
+    ).toBe(200);
 });
 
 test("returns 502 when the store is unavailable", async () => {

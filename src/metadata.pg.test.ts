@@ -212,11 +212,17 @@ const upload = (
     expiresAt: expiresAt.toISOString(),
 });
 
+// No byte limit unless a test sets one.
+const limits = (maxOpen: number, maxBytes = Number.MAX_SAFE_INTEGER) => ({
+    maxOpen,
+    maxBytes,
+});
+
 pgTest(
     "completing an upload writes the file, its event and the status together",
     async () => {
         const u = upload();
-        await metadata.createUpload(u, 5);
+        await metadata.createUpload(u, limits(5));
         expect(await metadata.getUpload("user-1", u.id)).toEqual(u);
         expect(await metadata.getUpload("user-2", u.id)).toBeNull();
 
@@ -235,7 +241,7 @@ pgTest(
 
         // A failure inside the lock rolls everything back.
         const v = upload();
-        await metadata.createUpload(v, 5);
+        await metadata.createUpload(v, limits(5));
         await expect(
             metadata.lockUpload("user-1", v.id, async (_row, tx) => {
                 await tx.complete({ ...record(), id: v.fileId }, "req-10");
@@ -249,7 +255,7 @@ pgTest(
 
 pgTest("the upload lock serialises two callers", async () => {
     const u = upload();
-    await metadata.createUpload(u, 5);
+    await metadata.createUpload(u, limits(5));
     const order: string[] = [];
     await Promise.all([
         metadata.lockUpload("user-1", u.id, async (_row, tx) => {
@@ -271,7 +277,8 @@ pgTest("lists open, unexpired uploads and erases an owner's rows", async () => {
     const fresh = upload();
     const stale = upload("user-1", new Date(Date.now() - 1000));
     const other = upload("user-2");
-    for (const u of [fresh, stale, other]) await metadata.createUpload(u, 5);
+    for (const u of [fresh, stale, other])
+        await metadata.createUpload(u, limits(5));
 
     expect((await metadata.listOpenUploads("user-1")).map((u) => u.id)).toEqual(
         [fresh.id],
@@ -287,17 +294,49 @@ pgTest("lists open, unexpired uploads and erases an owner's rows", async () => {
 
 pgTest("the open-upload cap holds under parallel inserts", async () => {
     const results = await Promise.all(
-        Array.from({ length: 6 }, () => metadata.createUpload(upload(), 3)),
+        Array.from({ length: 6 }, () =>
+            metadata.createUpload(upload(), limits(3)),
+        ),
     );
-    expect(results.filter(Boolean)).toHaveLength(3);
+    expect(results.filter((r) => r === "created")).toHaveLength(3);
+    expect(results.filter((r) => r === "too_many_uploads")).toHaveLength(3);
     // Expired uploads don't count.
     expect(
         await metadata.createUpload(
             upload("user-2", new Date(Date.now() - 1000)),
-            1,
+            limits(1),
         ),
-    ).toBe(true);
-    expect(await metadata.createUpload(upload("user-2"), 1)).toBe(true);
+    ).toBe("created");
+    expect(await metadata.createUpload(upload("user-2"), limits(1))).toBe(
+        "created",
+    );
     const expired = await metadata.listExpiredUploads(10);
     expect(expired.map((u) => u.ownerId)).toEqual(["user-2"]);
+});
+
+pgTest("the byte quota counts files and open uploads, atomically", async () => {
+    const GiB = 1024 ** 3;
+    // upload() declares 6 GiB.
+    await metadata.insertFile(
+        { ...record(), id: crypto.randomUUID(), size: 3 * GiB },
+        "req-q",
+    );
+    expect(await metadata.usedBytes("user-1")).toBe(3 * GiB);
+
+    // 3 + 6 fits in 10; a second 6 GiB upload doesn't, even in parallel.
+    const results = await Promise.all([
+        metadata.createUpload(upload(), limits(5, 10 * GiB)),
+        metadata.createUpload(upload(), limits(5, 10 * GiB)),
+    ]);
+    expect(results.sort()).toEqual(["created", "quota_exceeded"]);
+    expect(await metadata.usedBytes("user-1")).toBe(9 * GiB);
+
+    // Expired uploads and other owners don't count.
+    await metadata.createUpload(
+        upload("user-1", new Date(Date.now() - 1000)),
+        limits(5),
+    );
+    await metadata.createUpload(upload("user-2"), limits(5));
+    expect(await metadata.usedBytes("user-1")).toBe(9 * GiB);
+    expect(await metadata.usedBytes("nobody")).toBe(0);
 });

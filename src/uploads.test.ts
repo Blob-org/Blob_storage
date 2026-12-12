@@ -49,7 +49,13 @@ const sha256 = (data: Uint8Array) =>
     new Bun.CryptoHasher("sha256").update(data).digest("hex");
 
 // Form POST up to 10 bytes, parts of 4 bytes, multipart up to 100 bytes.
-function setup(options: { uploadTtl?: number; maxOpenUploads?: number } = {}) {
+function setup(
+    options: {
+        uploadTtl?: number;
+        maxOpenUploads?: number;
+        maxUserBytes?: number;
+    } = {},
+) {
     const store = createMemoryStore();
     const metadata = createMemoryMetadata();
     const multipart = createMemoryMultipart();
@@ -64,6 +70,7 @@ function setup(options: { uploadTtl?: number; maxOpenUploads?: number } = {}) {
         maxUploadBytes: 10,
         maxMultipartBytes: 100,
         maxOpenUploads: options.maxOpenUploads ?? 5,
+        maxUserBytes: options.maxUserBytes,
         partUrlTtl: 60,
         uploadTtl: options.uploadTtl ?? 600,
         minPartSize: 4,
@@ -329,6 +336,29 @@ test("at most maxOpenUploads uploads are open per user", async () => {
     expect(third.status).toBe(429);
     expect(third.body.code).toBe("too_many_uploads");
     expect((await call("u2", "POST", "/uploads", body)).status).toBe(200);
+});
+
+test("an upload that would pass the user's quota is refused before S3 is asked", async () => {
+    const ctx = setup({ maxUserBytes: 40 });
+    const done = await sendAll(ctx, "u1", bytes(12));
+    await ctx.call("u1", "POST", `/uploads/${done.id}/complete`);
+    // 12 stored + 16 reserved by an open upload = 28.
+    await sendAll(ctx, "u1", bytes(16));
+
+    const body = { name: "b.bin", size: 13, sha256: "b".repeat(64) };
+    const over = await ctx.call("u1", "POST", "/uploads", body);
+    expect(over.status).toBe(413);
+    expect(over.body).toMatchObject({
+        code: "quota_exceeded",
+        usedBytes: 28,
+        maxUserBytes: 40,
+    });
+    // Only the open one is still in S3; no new upload was started.
+    expect(ctx.multipart.uploads.size).toBe(1);
+    // Exactly at the quota fits; another user has their own.
+    const fits = { ...body, size: 12 };
+    expect((await ctx.call("u1", "POST", "/uploads", fits)).status).toBe(200);
+    expect((await ctx.call("u2", "POST", "/uploads", body)).status).toBe(200);
 });
 
 test("erasure aborts open uploads and removes every upload row", async () => {
