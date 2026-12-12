@@ -5,6 +5,7 @@ import {
     type FileRecord,
     migrate,
     type OutboxEvent,
+    type UploadRecord,
 } from "./metadata";
 
 // Runs against a real Postgres when TEST_DATABASE_URL is set (CI starts
@@ -26,7 +27,7 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-    if (url) await sql`TRUNCATE files, outbox`;
+    if (url) await sql`TRUNCATE files, outbox, uploads`;
 });
 
 afterAll(async () => {
@@ -190,4 +191,113 @@ pgTest("two relays draining at once send each event once", async () => {
 
     expect(sent).toHaveLength(20);
     expect(new Set(sent).size).toBe(20);
+});
+
+const upload = (
+    ownerId = "user-1",
+    expiresAt = new Date(Date.now() + 60_000),
+): UploadRecord => ({
+    id: crypto.randomUUID(),
+    fileId: crypto.randomUUID(),
+    ownerId,
+    s3UploadId: "s3-upload",
+    name: "big.bin",
+    size: 6 * 1024 * 1024 * 1024,
+    type: "application/octet-stream",
+    sha256: "cd".repeat(32),
+    partSize: 16 * 1024 * 1024,
+    partCount: 384,
+    status: "open",
+    createdAt: new Date().toISOString(),
+    expiresAt: expiresAt.toISOString(),
+});
+
+pgTest(
+    "completing an upload writes the file, its event and the status together",
+    async () => {
+        const u = upload();
+        await metadata.createUpload(u, 5);
+        expect(await metadata.getUpload("user-1", u.id)).toEqual(u);
+        expect(await metadata.getUpload("user-2", u.id)).toBeNull();
+
+        const file = { ...record(), id: u.fileId, size: u.size };
+        await metadata.lockUpload("user-1", u.id, async (row, tx) => {
+            expect(row?.status).toBe("open");
+            await tx.complete(file, "req-9");
+        });
+        expect((await metadata.getUpload("user-1", u.id))?.status).toBe(
+            "completed",
+        );
+        expect((await metadata.getFile("user-1", u.fileId))?.size).toBe(u.size);
+        const [{ count }] =
+            await sql`SELECT count(*)::int AS count FROM outbox`;
+        expect(count).toBe(1);
+
+        // A failure inside the lock rolls everything back.
+        const v = upload();
+        await metadata.createUpload(v, 5);
+        await expect(
+            metadata.lockUpload("user-1", v.id, async (_row, tx) => {
+                await tx.complete({ ...record(), id: v.fileId }, "req-10");
+                throw new Error("boom");
+            }),
+        ).rejects.toThrow("boom");
+        expect((await metadata.getUpload("user-1", v.id))?.status).toBe("open");
+        expect(await metadata.getFile("user-1", v.fileId)).toBeNull();
+    },
+);
+
+pgTest("the upload lock serialises two callers", async () => {
+    const u = upload();
+    await metadata.createUpload(u, 5);
+    const order: string[] = [];
+    await Promise.all([
+        metadata.lockUpload("user-1", u.id, async (_row, tx) => {
+            order.push("a start");
+            await Bun.sleep(50);
+            await tx.setStatus("aborted");
+            order.push("a end");
+        }),
+        Bun.sleep(10).then(() =>
+            metadata.lockUpload("user-1", u.id, async (row) => {
+                order.push(`b sees ${row?.status}`);
+            }),
+        ),
+    ]);
+    expect(order).toEqual(["a start", "a end", "b sees aborted"]);
+});
+
+pgTest("lists open, unexpired uploads and erases an owner's rows", async () => {
+    const fresh = upload();
+    const stale = upload("user-1", new Date(Date.now() - 1000));
+    const other = upload("user-2");
+    for (const u of [fresh, stale, other]) await metadata.createUpload(u, 5);
+
+    expect((await metadata.listOpenUploads("user-1")).map((u) => u.id)).toEqual(
+        [fresh.id],
+    );
+    expect(
+        (await metadata.listOpenUploads("user-1", true))
+            .map((u) => u.id)
+            .sort(),
+    ).toEqual([fresh.id, stale.id].sort());
+    expect(await metadata.deleteAllUploads("user-1")).toBe(2);
+    expect(await metadata.getUpload("user-2", other.id)).not.toBeNull();
+});
+
+pgTest("the open-upload cap holds under parallel inserts", async () => {
+    const results = await Promise.all(
+        Array.from({ length: 6 }, () => metadata.createUpload(upload(), 3)),
+    );
+    expect(results.filter(Boolean)).toHaveLength(3);
+    // Expired uploads don't count.
+    expect(
+        await metadata.createUpload(
+            upload("user-2", new Date(Date.now() - 1000)),
+            1,
+        ),
+    ).toBe(true);
+    expect(await metadata.createUpload(upload("user-2"), 1)).toBe(true);
+    const expired = await metadata.listExpiredUploads(10);
+    expect(expired.map((u) => u.ownerId)).toEqual(["user-2"]);
 });

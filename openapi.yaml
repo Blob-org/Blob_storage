@@ -65,6 +65,259 @@ paths:
         "502":
           $ref: "#/components/responses/StorageUnavailable"
 
+  /uploads:
+    get:
+      summary: List your open multipart uploads
+      description: |
+        Uploads started with `POST /uploads` that are neither completed,
+        aborted nor expired, newest first. A browser uses this to resume an
+        upload started elsewhere: it matches the file by name, size and
+        SHA-256 (ADR 0012).
+      operationId: listUploads
+      responses:
+        "200":
+          description: The caller's open uploads.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [uploads]
+                properties:
+                  uploads:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Upload"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "502":
+          $ref: "#/components/responses/StorageUnavailable"
+    post:
+      summary: Start a multipart upload
+      description: |
+        For files larger than `MAX_UPLOAD_BYTES`. Starts an S3 multipart
+        upload; the browser then sends the parts straight to S3 with URLs
+        from `POST /uploads/{id}/parts`. The SHA-256 is the browser's claim
+        until the checksum consumer verifies the stored file.
+      operationId: startUpload
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, size, sha256]
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                size:
+                  type: integer
+                  minimum: 1
+                type:
+                  type: string
+                  description: MIME type. Anything not shaped like `type/subtype` is stored as `application/octet-stream`.
+                sha256:
+                  type: string
+                  pattern: "^[0-9a-f]{64}$"
+      responses:
+        "200":
+          description: Started.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Upload"
+        "400":
+          description: |
+            Invalid body, or a file at or under `MAX_UPLOAD_BYTES`, which
+            goes through `POST /upload` instead. The latter answer carries
+            `maxUploadBytes`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          description: Larger than `MAX_MULTIPART_BYTES` (default 5 GiB). Carries `maxMultipartBytes`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: The caller already has `MAX_OPEN_UPLOADS` (default 5) open uploads.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          $ref: "#/components/responses/StorageUnavailable"
+
+  /uploads/{id}:
+    delete:
+      summary: Abort a multipart upload
+      description: Frees the parts already stored. Aborting an aborted or expired upload is a no-op.
+      operationId: abortUpload
+      parameters:
+        - $ref: "#/components/parameters/UploadId"
+      responses:
+        "204":
+          description: Aborted.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/UploadNotFound"
+        "409":
+          description: Already completed; delete the file instead.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          $ref: "#/components/responses/StorageUnavailable"
+
+  /uploads/{id}/parts:
+    get:
+      summary: List the parts S3 already holds
+      description: For resuming. The browser sends only the parts missing here.
+      operationId: listUploadParts
+      parameters:
+        - $ref: "#/components/parameters/UploadId"
+      responses:
+        "200":
+          description: Parts received so far.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [parts]
+                properties:
+                  parts:
+                    type: array
+                    items:
+                      type: object
+                      required: [partNumber, etag, size]
+                      properties:
+                        partNumber:
+                          type: integer
+                        etag:
+                          type: string
+                        size:
+                          type: integer
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/UploadNotFound"
+        "410":
+          $ref: "#/components/responses/UploadGone"
+        "502":
+          $ref: "#/components/responses/StorageUnavailable"
+    post:
+      summary: Get presigned URLs for parts
+      description: |
+        Each URL accepts one `PUT` of exactly `size` bytes to S3, and lasts
+        `PART_URL_TTL` seconds (default 15 minutes). Keep the `ETag` header
+        S3 returns; the bucket's CORS rule must expose it. The URLs are
+        credentials and are never logged.
+      operationId: presignUploadParts
+      parameters:
+        - $ref: "#/components/parameters/UploadId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [partNumbers]
+              properties:
+                partNumbers:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  uniqueItems: true
+                  items:
+                    type: integer
+                    minimum: 1
+      responses:
+        "200":
+          description: One URL per requested part.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [parts, expiresAt]
+                properties:
+                  parts:
+                    type: array
+                    items:
+                      type: object
+                      required: [partNumber, size, url]
+                      properties:
+                        partNumber:
+                          type: integer
+                        size:
+                          type: integer
+                        url:
+                          type: string
+                          format: uri
+                  expiresAt:
+                    type: string
+                    format: date-time
+        "400":
+          description: Part numbers missing, repeated, or outside `1..partCount`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/UploadNotFound"
+        "410":
+          $ref: "#/components/responses/UploadGone"
+        "502":
+          $ref: "#/components/responses/StorageUnavailable"
+
+  /uploads/{id}/complete:
+    post:
+      summary: Complete a multipart upload
+      description: |
+        Joins the parts S3 holds (the part list comes from S3, not the
+        client), checks the size, then writes the file record and its
+        `file.uploaded` event in one transaction. The file starts as
+        `processing` until the checksum consumer settles it. Safe to retry:
+        a completed upload answers with the same record.
+      operationId: completeUpload
+      parameters:
+        - $ref: "#/components/parameters/UploadId"
+      responses:
+        "200":
+          description: Stored.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StoredFile"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/UploadNotFound"
+        "409":
+          description: Some parts are missing. Carries up to 100 `missing` part numbers.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "410":
+          $ref: "#/components/responses/UploadGone"
+        "422":
+          description: The joined file's size differs from the one given at start. The upload is aborted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          $ref: "#/components/responses/StorageUnavailable"
+
   /files:
     get:
       summary: List your files
@@ -198,7 +451,32 @@ components:
       bearerFormat: JWT
       description: Access token from auth_service `POST /login`.
 
+  parameters:
+    UploadId:
+      name: id
+      in: path
+      required: true
+      description: The `id` returned by `POST /uploads`.
+      schema:
+        type: string
+        format: uuid
   responses:
+    UploadNotFound:
+      description: Unknown id, malformed id, or another user's upload.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: Not found
+    UploadGone:
+      description: The upload was aborted or has expired (after `UPLOAD_TTL`, default 24 hours).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: Upload expired or aborted
     Unauthorized:
       description: Missing, invalid or expired access token.
       content:
@@ -278,6 +556,36 @@ components:
           type: string
           description: Compare with the downloaded bytes to verify them.
 
+    Upload:
+      type: object
+      required: [id, fileId, name, size, type, sha256, partSize, partCount, createdAt, expiresAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        fileId:
+          type: string
+          format: uuid
+          description: The file's id once completed.
+        name:
+          type: string
+        size:
+          type: integer
+        type:
+          type: string
+        sha256:
+          type: string
+        partSize:
+          type: integer
+          description: Bytes in every part but the last (16 MiB or more).
+        partCount:
+          type: integer
+        createdAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
     Error:
       type: object
       required: [error]
