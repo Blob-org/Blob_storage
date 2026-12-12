@@ -62,6 +62,67 @@ export type MetadataStore = {
     ): Promise<boolean>;
 };
 
+// A multipart upload in progress (ADR 0012). "open" until it is completed,
+// aborted by its owner, or expired by the sweeper.
+export type UploadStatus = "open" | "completed" | "aborted" | "expired";
+
+export type UploadRecord = {
+    id: string;
+    // The file's id once completed; also the object key's last segment.
+    fileId: string;
+    ownerId: string;
+    // S3's own id for the multipart upload.
+    s3UploadId: string;
+    name: string;
+    size: number;
+    type: string;
+    // Declared by the browser; the checksum consumer verifies it.
+    sha256: string;
+    partSize: number;
+    partCount: number;
+    status: UploadStatus;
+    createdAt: string;
+    expiresAt: string;
+};
+
+// What `lockUpload` lets its callback do while the upload's row is locked.
+export type UploadTx = {
+    // Inserts the file record and its file.uploaded event, and marks the
+    // upload completed, all in the lock's transaction.
+    complete(record: FileRecord, requestId: string): Promise<void>;
+    setStatus(
+        status: Exclude<UploadStatus, "open" | "completed">,
+    ): Promise<void>;
+};
+
+export type UploadStore = {
+    // Inserts the row unless the owner already has `maxOpen` open, unexpired
+    // uploads; false then. Checked and inserted atomically per owner, so
+    // parallel calls can't pass the cap together.
+    createUpload(upload: UploadRecord, maxOpen: number): Promise<boolean>;
+    getUpload(ownerId: string, id: string): Promise<UploadRecord | null>;
+    // Open and not yet past expiresAt, newest first. With
+    // `includeExpired`, also open ones past it that the sweeper hasn't
+    // reached yet.
+    listOpenUploads(
+        ownerId: string,
+        includeExpired?: boolean,
+    ): Promise<UploadRecord[]>;
+    // Runs `fn` with the upload's row locked, so Complete, Abort, the
+    // sweeper and erasure never act on the same upload at once. `fn` gets
+    // null when the caller has no such upload.
+    lockUpload<T>(
+        ownerId: string,
+        id: string,
+        fn: (upload: UploadRecord | null, tx: UploadTx) => Promise<T>,
+    ): Promise<T>;
+    // Removes every upload row of an owner (erasure). How many went.
+    deleteAllUploads(ownerId: string): Promise<number>;
+    // Open uploads of any owner past expiresAt, oldest first, for the
+    // sweeper.
+    listExpiredUploads(limit: number): Promise<UploadRecord[]>;
+};
+
 export type DrainResult = { published: number; failed: number };
 
 export type Outbox = {
@@ -127,6 +188,27 @@ DO $$ BEGIN
         CHECK (status IN ('processing', 'ready', 'rejected'));
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
+
+CREATE TABLE IF NOT EXISTS uploads (
+    id uuid PRIMARY KEY,
+    file_id uuid NOT NULL UNIQUE,
+    owner_id text NOT NULL,
+    s3_upload_id text NOT NULL,
+    name text NOT NULL,
+    size bigint NOT NULL,
+    type text NOT NULL,
+    sha256 text NOT NULL,
+    part_size bigint NOT NULL,
+    part_count integer NOT NULL,
+    status text NOT NULL
+        CHECK (status IN ('open', 'completed', 'aborted', 'expired')),
+    created_at timestamptz NOT NULL,
+    expires_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS uploads_owner_status
+    ON uploads (owner_id, status);
+CREATE INDEX IF NOT EXISTS uploads_open_expiry
+    ON uploads (expires_at) WHERE status = 'open';
 `;
 
 export async function migrate(sql: SQL) {
@@ -161,25 +243,63 @@ const toRecord = (row: FileRow): FileRecord => ({
     ...(row.status_reason ? { statusReason: row.status_reason } : {}),
 });
 
-export function createPostgresMetadata(sql: SQL): MetadataStore & Outbox {
+type UploadRow = {
+    id: string;
+    file_id: string;
+    owner_id: string;
+    s3_upload_id: string;
+    name: string;
+    size: string | number;
+    type: string;
+    sha256: string;
+    part_size: string | number;
+    part_count: number;
+    status: UploadStatus;
+    created_at: Date;
+    expires_at: Date;
+};
+
+const toUpload = (row: UploadRow): UploadRecord => ({
+    id: row.id,
+    fileId: row.file_id,
+    ownerId: row.owner_id,
+    s3UploadId: row.s3_upload_id,
+    name: row.name,
+    size: Number(row.size),
+    type: row.type,
+    sha256: row.sha256,
+    partSize: Number(row.part_size),
+    partCount: row.part_count,
+    status: row.status,
+    createdAt: row.created_at.toISOString(),
+    expiresAt: row.expires_at.toISOString(),
+});
+
+// Written in the caller's transaction, so the record and its event commit
+// (or roll back) with whatever else that transaction does.
+async function insertFileWith(tx: SQL, record: FileRecord, requestId: string) {
+    const event = uploadedEvent(record, requestId);
+    // Bun.sql sends a plain object as jsonb; a JSON string would be
+    // stored as a jsonb string instead.
+    await tx`
+        INSERT INTO files (id, owner_id, name, size, type, sha256,
+                           created_at, status)
+        VALUES (${record.id}, ${record.ownerId}, ${record.name},
+                ${record.size}, ${record.type}, ${record.sha256},
+                ${record.createdAt}, ${record.status})`;
+    await tx`
+        INSERT INTO outbox (id, type, payload, request_id)
+        VALUES (${event.id}, ${event.type},
+                ${event.payload},
+                ${event.requestId})`;
+}
+
+export function createPostgresMetadata(
+    sql: SQL,
+): MetadataStore & UploadStore & Outbox {
     return {
         async insertFile(record, requestId) {
-            const event = uploadedEvent(record, requestId);
-            // Bun.sql sends a plain object as jsonb; a JSON string would be
-            // stored as a jsonb string instead.
-            await sql.begin(async (tx) => {
-                await tx`
-                    INSERT INTO files (id, owner_id, name, size, type, sha256,
-                                       created_at, status)
-                    VALUES (${record.id}, ${record.ownerId}, ${record.name},
-                            ${record.size}, ${record.type}, ${record.sha256},
-                            ${record.createdAt}, ${record.status})`;
-                await tx`
-                    INSERT INTO outbox (id, type, payload, request_id)
-                    VALUES (${event.id}, ${event.type},
-                            ${event.payload},
-                            ${event.requestId})`;
-            });
+            await sql.begin((tx) => insertFileWith(tx, record, requestId));
         },
         async getFile(ownerId, id) {
             const rows: FileRow[] = await sql`
@@ -193,10 +313,18 @@ export function createPostgresMetadata(sql: SQL): MetadataStore & Outbox {
             return rows.map(toRecord);
         },
         async deleteFile(ownerId, id) {
-            const rows = await sql`
-                DELETE FROM files WHERE owner_id = ${ownerId} AND id = ${id}
-                RETURNING id`;
-            return rows.length > 0;
+            // The upload row holds the name and digest too, so it goes with
+            // the file.
+            return sql.begin(async (tx) => {
+                await tx`
+                    DELETE FROM uploads
+                    WHERE owner_id = ${ownerId} AND file_id = ${id}`;
+                const rows = await tx`
+                    DELETE FROM files
+                    WHERE owner_id = ${ownerId} AND id = ${id}
+                    RETURNING id`;
+                return rows.length > 0;
+            });
         },
         async deleteAllFiles(ownerId) {
             const rows = await sql`
@@ -211,6 +339,80 @@ export function createPostgresMetadata(sql: SQL): MetadataStore & Outbox {
                     AND status = 'processing'
                 RETURNING id`;
             return rows.length > 0;
+        },
+
+        async createUpload(u, maxOpen) {
+            return sql.begin(async (tx) => {
+                // Serialises this owner's inserts for the count below.
+                await tx`
+                    SELECT pg_advisory_xact_lock(
+                        hashtext('blob_storage.uploads'),
+                        hashtext(${u.ownerId}))`;
+                const [{ open }] = await tx`
+                    SELECT count(*)::int AS open FROM uploads
+                    WHERE owner_id = ${u.ownerId} AND status = 'open'
+                        AND expires_at > now()`;
+                if (open >= maxOpen) return false;
+                await tx`
+                    INSERT INTO uploads (id, file_id, owner_id, s3_upload_id,
+                                         name, size, type, sha256, part_size,
+                                         part_count, status, created_at,
+                                         expires_at)
+                    VALUES (${u.id}, ${u.fileId}, ${u.ownerId},
+                            ${u.s3UploadId}, ${u.name}, ${u.size}, ${u.type},
+                            ${u.sha256}, ${u.partSize}, ${u.partCount},
+                            ${u.status}, ${u.createdAt}, ${u.expiresAt})`;
+                return true;
+            });
+        },
+        async getUpload(ownerId, id) {
+            const rows: UploadRow[] = await sql`
+                SELECT * FROM uploads
+                WHERE owner_id = ${ownerId} AND id = ${id}`;
+            return rows[0] ? toUpload(rows[0]) : null;
+        },
+        async listOpenUploads(ownerId, includeExpired = false) {
+            const rows: UploadRow[] = await sql`
+                SELECT * FROM uploads
+                WHERE owner_id = ${ownerId} AND status = 'open'
+                    AND (${includeExpired} OR expires_at > now())
+                ORDER BY created_at DESC`;
+            return rows.map(toUpload);
+        },
+        async lockUpload(ownerId, id, fn) {
+            return sql.begin(async (tx) => {
+                const rows: UploadRow[] = await tx`
+                    SELECT * FROM uploads
+                    WHERE owner_id = ${ownerId} AND id = ${id}
+                    FOR UPDATE`;
+                const upload = rows[0] ? toUpload(rows[0]) : null;
+                return fn(upload, {
+                    async complete(record, requestId) {
+                        await insertFileWith(tx, record, requestId);
+                        await tx`
+                            UPDATE uploads SET status = 'completed'
+                            WHERE id = ${id}`;
+                    },
+                    async setStatus(status) {
+                        await tx`
+                            UPDATE uploads SET status = ${status}
+                            WHERE id = ${id}`;
+                    },
+                });
+            });
+        },
+        async deleteAllUploads(ownerId) {
+            const rows = await sql`
+                DELETE FROM uploads WHERE owner_id = ${ownerId} RETURNING id`;
+            return rows.length;
+        },
+        async listExpiredUploads(limit) {
+            const rows: UploadRow[] = await sql`
+                SELECT * FROM uploads
+                WHERE status = 'open' AND expires_at <= now()
+                ORDER BY expires_at
+                LIMIT ${limit}`;
+            return rows.map(toUpload);
         },
 
         // The claimed rows stay locked until the transaction ends, so another
@@ -267,10 +469,19 @@ type MemoryOutboxRow = OutboxEvent & { nextAttemptAt: number; error?: string };
 // Same contract, in memory, for tests.
 export function createMemoryMetadata() {
     const files = new Map<string, FileRecord>();
+    const uploads = new Map<string, UploadRecord>();
     const outbox: MemoryOutboxRow[] = [];
+    // One lock at a time per upload, like the row lock in Postgres.
+    const locks = new Map<string, Promise<unknown>>();
     const store: MetadataStore &
-        Outbox & { files: typeof files; outbox: typeof outbox } = {
+        UploadStore &
+        Outbox & {
+            files: typeof files;
+            uploads: typeof uploads;
+            outbox: typeof outbox;
+        } = {
         files,
+        uploads,
         outbox,
         async insertFile(record, requestId) {
             if (files.has(record.id)) throw new Error("duplicate file id");
@@ -291,6 +502,9 @@ export function createMemoryMetadata() {
         },
         async deleteFile(ownerId, id) {
             if (files.get(id)?.ownerId !== ownerId) return false;
+            for (const [key, upload] of uploads) {
+                if (upload.fileId === id) uploads.delete(key);
+            }
             return files.delete(id);
         },
         async deleteAllFiles(ownerId) {
@@ -307,6 +521,68 @@ export function createMemoryMetadata() {
             record.status = status;
             if (reason) record.statusReason = reason;
             return true;
+        },
+        async createUpload(upload, maxOpen) {
+            if (uploads.has(upload.id)) throw new Error("duplicate upload id");
+            const open = await store.listOpenUploads(upload.ownerId);
+            if (open.length >= maxOpen) return false;
+            uploads.set(upload.id, { ...upload });
+            return true;
+        },
+        async getUpload(ownerId, id) {
+            const upload = uploads.get(id);
+            return upload?.ownerId === ownerId ? { ...upload } : null;
+        },
+        async listOpenUploads(ownerId, includeExpired = false) {
+            const now = new Date().toISOString();
+            return [...uploads.values()]
+                .filter(
+                    (u) =>
+                        u.ownerId === ownerId &&
+                        u.status === "open" &&
+                        (includeExpired || u.expiresAt > now),
+                )
+                .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+                .map((u) => ({ ...u }));
+        },
+        async lockUpload(ownerId, id, fn) {
+            const previous = locks.get(id) ?? Promise.resolve();
+            const run = previous
+                .catch(() => {})
+                .then(async () => {
+                    const stored = uploads.get(id);
+                    const upload =
+                        stored?.ownerId === ownerId ? { ...stored } : null;
+                    return fn(upload, {
+                        async complete(record, requestId) {
+                            await store.insertFile(record, requestId);
+                            if (stored) stored.status = "completed";
+                        },
+                        async setStatus(status) {
+                            if (stored) stored.status = status;
+                        },
+                    });
+                });
+            locks.set(id, run);
+            run.finally(() => {
+                if (locks.get(id) === run) locks.delete(id);
+            }).catch(() => {});
+            return run;
+        },
+        async deleteAllUploads(ownerId) {
+            let count = 0;
+            for (const [id, upload] of uploads) {
+                if (upload.ownerId === ownerId && uploads.delete(id)) count++;
+            }
+            return count;
+        },
+        async listExpiredUploads(limit) {
+            const now = new Date().toISOString();
+            return [...uploads.values()]
+                .filter((u) => u.status === "open" && u.expiresAt <= now)
+                .sort((a, b) => a.expiresAt.localeCompare(b.expiresAt))
+                .slice(0, limit)
+                .map((u) => ({ ...u }));
         },
         async drain(limit, publish, retryDelayMs) {
             const result: DrainResult = { published: 0, failed: 0 };

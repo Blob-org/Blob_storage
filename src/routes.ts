@@ -2,9 +2,15 @@ import { join } from "node:path";
 import type { Verify } from "./auth";
 import { docsRoutes } from "./docs";
 import type { Logger } from "./log";
-import type { FileRecord, MetadataStore } from "./metadata";
+import type { FileRecord, MetadataStore, UploadStore } from "./metadata";
+import type { MultipartStore } from "./multipart";
 import { type Handler, logRoute, type RequestContext } from "./requestLog";
 import { type FileStore, fileKey } from "./storage";
+import {
+    contentDisposition,
+    createUploadHandlers,
+    type UploadLimits,
+} from "./uploads";
 
 // Strict, so a malformed id is a 404 rather than a Postgres uuid error.
 const idPattern =
@@ -19,10 +25,14 @@ export function createRoutes({
     corsOrigin,
     maxUploadBytes,
     downloadUrlTtl,
+    multipart,
+    uploadLimits,
 }: {
     rootDir: string;
     store: FileStore;
-    metadata: MetadataStore;
+    metadata: MetadataStore & UploadStore;
+    multipart: MultipartStore;
+    uploadLimits: Omit<UploadLimits, "maxUploadBytes">;
     verify: Verify;
     log: Logger;
     corsOrigin: string;
@@ -102,6 +112,13 @@ export function createRoutes({
         };
     }
 
+    const uploads = createUploadHandlers({
+        metadata,
+        multipart,
+        limits: { ...uploadLimits, maxUploadBytes },
+        unavailable: storageUnavailable,
+    });
+
     return {
         "/openapi.json": logRoute(
             log,
@@ -179,7 +196,7 @@ export function createRoutes({
                     await store.put(key, bytes, {
                         type,
                         // Makes the presigned link download under the real name.
-                        contentDisposition: `attachment; filename*=UTF-8''${encodeURIComponent(meta.name)}`,
+                        contentDisposition: contentDisposition(meta.name),
                     });
                 } catch (error) {
                     return storageUnavailable(ctx, "put", error);
@@ -205,6 +222,39 @@ export function createRoutes({
             }),
         }),
 
+        "/uploads": logRoute(log, "/uploads", {
+            OPTIONS: preflight,
+            GET: withAuth(uploads.list),
+            POST: withAuth(uploads.initiate),
+        }),
+
+        "/uploads/:id": logRoute(log, "/uploads/:id", {
+            OPTIONS: preflight,
+            DELETE: withAuth((request: Bun.BunRequest<"/uploads/:id">, ctx) =>
+                uploads.abort(request, request.params.id, ctx),
+            ),
+        }),
+
+        "/uploads/:id/parts": logRoute(log, "/uploads/:id/parts", {
+            OPTIONS: preflight,
+            GET: withAuth(
+                (request: Bun.BunRequest<"/uploads/:id/parts">, ctx) =>
+                    uploads.listParts(request, request.params.id, ctx),
+            ),
+            POST: withAuth(
+                (request: Bun.BunRequest<"/uploads/:id/parts">, ctx) =>
+                    uploads.presign(request, request.params.id, ctx),
+            ),
+        }),
+
+        "/uploads/:id/complete": logRoute(log, "/uploads/:id/complete", {
+            OPTIONS: preflight,
+            POST: withAuth(
+                (request: Bun.BunRequest<"/uploads/:id/complete">, ctx) =>
+                    uploads.complete(request, request.params.id, ctx),
+            ),
+        }),
+
         "/files": logRoute(log, "/files", {
             OPTIONS: preflight,
             GET: withAuth(async (_request: Request, ctx) => {
@@ -225,6 +275,9 @@ export function createRoutes({
                 const { userId } = ctx;
                 let deleted = 0;
                 try {
+                    // Open multipart uploads first, so none completes
+                    // after the objects below are gone.
+                    await uploads.eraseUploads(userId);
                     // Every object under the caller's prefix goes: bytes,
                     // pre-Postgres `.json` records, and orphaned bytes from
                     // an upload whose record was never written, which are

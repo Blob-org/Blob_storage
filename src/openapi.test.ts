@@ -3,6 +3,7 @@ import spec from "../openapi.yaml";
 import { docsRoutes } from "./docs";
 import { createLogger } from "./log";
 import { createMemoryMetadata } from "./metadata";
+import { createMemoryMultipart } from "./multipart";
 import { createRoutes } from "./routes";
 import { createMemoryStore } from "./storage";
 
@@ -19,6 +20,13 @@ const routes = createRoutes({
     corsOrigin: "http://app.test",
     maxUploadBytes: 1024,
     downloadUrlTtl: 60,
+    multipart: createMemoryMultipart(),
+    uploadLimits: {
+        maxMultipartBytes: 4096,
+        maxOpenUploads: 5,
+        partUrlTtl: 60,
+        uploadTtl: 600,
+    },
 });
 
 test("the spec documents exactly the routes the server has", () => {
