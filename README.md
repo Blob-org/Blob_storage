@@ -87,7 +87,15 @@ Each upload's bytes are stored in S3 as `files/<user>/<id>`, and its record (the
 
 ### Multipart uploads (ADR 0012)
 
-Files over `MAX_UPLOAD_BYTES` skip this server: the browser asks `POST /uploads` to start one, gets presigned part URLs, `PUT`s each part straight to S3 and keeps the `ETag` S3 answers with, then calls complete. Upload rows live in the Postgres `uploads` table. Multipart calls use the AWS SDK (Bun's `S3Client` can't do multipart), configured from the same `S3_*` variables; part URLs are signed for `S3_PUBLIC_ENDPOINT` like download links. The bucket needs a CORS rule that allows `PUT` from the app's origins and exposes `ETag`. A sweeper in the server aborts uploads left open past `UPLOAD_TTL`; also add an S3 lifecycle rule that aborts incomplete multipart uploads after 2 days, as a backstop.
+Files over `MAX_UPLOAD_BYTES` skip this server: the browser asks `POST /uploads` to start one, gets presigned part URLs, `PUT`s each part straight to S3 and keeps the `ETag` S3 answers with, then calls complete. Upload rows live in the Postgres `uploads` table. Multipart calls use the AWS SDK (Bun's `S3Client` can't do multipart), configured from the same `S3_*` variables; part URLs are signed for `S3_PUBLIC_ENDPOINT` like download links. A sweeper in the server aborts uploads left open past `UPLOAD_TTL`.
+
+The bucket needs a CORS rule that allows `PUT` from the app's origins and exposes `ETag`, and a lifecycle rule that aborts incomplete multipart uploads after 2 days as a backstop for the sweeper. Apply both once per bucket:
+
+```bash
+BUCKET_CORS_ORIGINS=https://files.example.com bun scripts/configure-bucket.ts
+```
+
+Local S3Mock already allows every origin and exposes all headers, so Compose needs neither.
 
 ```bash
 TOKEN=$(curl -s -X POST localhost:4000/login -H 'content-type: application/json' \
