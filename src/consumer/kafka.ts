@@ -153,16 +153,22 @@ export async function consumeWithRetries({
                     once: true,
                 });
                 log.info("consumer started", { topic, group });
-                for await (const message of stream as AsyncIterable<KafkaMessage>) {
-                    if (signal.aborted) break;
-                    if (delayed) {
-                        const wait = waitFor(message, Date.now());
-                        if (wait > 0) {
-                            await Promise.race([Bun.sleep(wait), stop]);
-                            if (signal.aborted) break;
+                try {
+                    for await (const message of stream as AsyncIterable<KafkaMessage>) {
+                        if (signal.aborted) break;
+                        if (delayed) {
+                            const wait = waitFor(message, Date.now());
+                            if (wait > 0) {
+                                await Promise.race([Bun.sleep(wait), stop]);
+                                if (signal.aborted) break;
+                            }
                         }
+                        await process(toDelivery(message, topics, send));
                     }
-                    await process(toDelivery(message, topics, send));
+                } catch (error) {
+                    // Closing the stream on shutdown ends the iterator with
+                    // an AbortError; that is a clean stop, not a crash.
+                    if (!signal.aborted) throw error;
                 }
             }),
         );
