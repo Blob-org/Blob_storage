@@ -149,9 +149,24 @@ export async function consumeWithRetries({
                     mode: "committed",
                     fallbackMode: "earliest",
                 });
-                signal.addEventListener("abort", () => void stream.close(), {
-                    once: true,
+                // Leaving the loop early (break on abort) destroys the
+                // stream with an AbortError, which close() and the stream's
+                // "error" event then report. On shutdown that's expected.
+                stream.on("error", (error) => {
+                    if (!signal.aborted) {
+                        log.error("consumer stream failed", {
+                            topic,
+                            error: String(error),
+                        });
+                    }
                 });
+                signal.addEventListener(
+                    "abort",
+                    () => {
+                        stream.close().catch(() => {});
+                    },
+                    { once: true },
+                );
                 log.info("consumer started", { topic, group });
                 try {
                     for await (const message of stream as AsyncIterable<KafkaMessage>) {
