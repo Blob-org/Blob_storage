@@ -1,4 +1,5 @@
 import type {
+    CreateUploadResult,
     FileRecord,
     MetadataStore,
     UploadRecord,
@@ -28,6 +29,8 @@ export type UploadLimits = {
     maxUploadBytes: number;
     maxMultipartBytes: number;
     maxOpenUploads: number;
+    // Total bytes one user may store, open uploads included.
+    maxUserBytes: number;
     // Seconds.
     partUrlTtl: number;
     uploadTtl: number;
@@ -40,6 +43,19 @@ export type UploadLimits = {
 export function partSizeFor(size: number, minPartSize = MIN_PART_SIZE) {
     if (size <= minPartSize * MAX_PARTS) return minPartSize;
     return Math.ceil(size / MAX_PARTS / MiB) * MiB;
+}
+
+// 413 with how much is used, so the client can say so.
+export function quotaExceeded(usedBytes: number, maxUserBytes: number) {
+    return Response.json(
+        {
+            error: "Storage quota exceeded",
+            code: "quota_exceeded",
+            usedBytes,
+            maxUserBytes,
+        },
+        { status: 413 },
+    );
 }
 
 export function contentDisposition(name: string) {
@@ -107,6 +123,22 @@ export function createUploadHandlers({
             ctx.log.warn("upload rejected", { reason, userId });
             return json(code ? { error, code } : { error }, status);
         };
+        const tooManyUploads = () =>
+            reject(
+                "too many open uploads",
+                `At most ${limits.maxOpenUploads} uploads can be open at once`,
+                429,
+                "too_many_uploads",
+            );
+        const overQuota = (used: number) => {
+            ctx.log.warn("upload rejected", {
+                reason: "quota exceeded",
+                size: fileSize,
+                usedBytes: used,
+                userId,
+            });
+            return quotaExceeded(used, limits.maxUserBytes);
+        };
         if (!body) return reject("bad body", "Expected a JSON object");
 
         const { name, size, type, sha256 } = body;
@@ -151,18 +183,20 @@ export function createUploadHandlers({
                 : "application/octet-stream";
 
         let open: UploadRecord[];
+        let used: number;
         try {
             open = await metadata.listOpenUploads(userId);
+            used = await metadata.usedBytes(userId);
         } catch (error) {
             return unavailable(ctx, "list uploads", error);
         }
         if (open.length >= limits.maxOpenUploads) {
-            return reject(
-                "too many open uploads",
-                `At most ${limits.maxOpenUploads} uploads can be open at once`,
-                429,
-                "too_many_uploads",
-            );
+            return tooManyUploads();
+        }
+        // Checked again atomically when the row is inserted; this one
+        // saves starting an S3 upload that would be refused.
+        if (used + fileSize > limits.maxUserBytes) {
+            return overQuota(used);
         }
 
         const fileId = crypto.randomUUID();
@@ -194,24 +228,23 @@ export function createUploadHandlers({
             createdAt: new Date(now).toISOString(),
             expiresAt: new Date(now + limits.uploadTtl * 1000).toISOString(),
         };
-        let created: boolean;
+        let created: CreateUploadResult;
         try {
-            created = await metadata.createUpload(
-                upload,
-                limits.maxOpenUploads,
-            );
+            created = await metadata.createUpload(upload, {
+                maxOpen: limits.maxOpenUploads,
+                maxBytes: limits.maxUserBytes,
+            });
         } catch (error) {
             await multipart.abort(key, s3UploadId).catch(() => {});
             return unavailable(ctx, "insert upload", error);
         }
-        if (!created) {
-            // Another request took the last slot since the check above.
+        if (created !== "created") {
+            // Another request took the last slot or the last bytes since
+            // the checks above.
             await multipart.abort(key, s3UploadId).catch(() => {});
-            return reject(
-                "too many open uploads",
-                `At most ${limits.maxOpenUploads} uploads can be open at once`,
-                429,
-                "too_many_uploads",
+            if (created === "too_many_uploads") return tooManyUploads();
+            return overQuota(
+                await metadata.usedBytes(userId).catch(() => used),
             );
         }
         ctx.log.info("upload started", {

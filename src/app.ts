@@ -59,6 +59,7 @@ export function startServer({
     multipart = multipartFromEnv(),
     maxMultipartBytes = numberFromEnv("MAX_MULTIPART_BYTES", 5 * 1024 ** 3),
     maxOpenUploads = numberFromEnv("MAX_OPEN_UPLOADS", 5),
+    maxUserBytes = numberFromEnv("MAX_USER_BYTES", 10 * 1024 ** 3),
     partUrlTtl = numberFromEnv("PART_URL_TTL", 15 * 60),
     uploadTtl = numberFromEnv("UPLOAD_TTL", 24 * 60 * 60),
     minPartSize,
@@ -74,6 +75,7 @@ export function startServer({
     multipart?: MultipartStore;
     maxMultipartBytes?: number;
     maxOpenUploads?: number;
+    maxUserBytes?: number;
     partUrlTtl?: number;
     uploadTtl?: number;
     minPartSize?: number;
@@ -96,6 +98,7 @@ export function startServer({
             uploadLimits: {
                 maxMultipartBytes,
                 maxOpenUploads,
+                maxUserBytes,
                 partUrlTtl,
                 uploadTtl,
                 minPartSize,

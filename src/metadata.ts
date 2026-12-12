@@ -47,6 +47,10 @@ export type MetadataStore = {
     getFile(ownerId: string, id: string): Promise<FileRecord | null>;
     // Newest first.
     listFiles(ownerId: string): Promise<FileRecord[]>;
+    // Bytes the owner holds or has reserved: every file record (rejected
+    // ones too, their bytes are still stored) plus open, unexpired
+    // multipart uploads, which count at their declared size.
+    usedBytes(ownerId: string): Promise<number>;
     // True if a record was removed.
     deleteFile(ownerId: string, id: string): Promise<boolean>;
     // How many records were removed.
@@ -95,11 +99,21 @@ export type UploadTx = {
     ): Promise<void>;
 };
 
+// Why createUpload refused, or "created".
+export type CreateUploadResult =
+    | "created"
+    | "too_many_uploads"
+    | "quota_exceeded";
+
 export type UploadStore = {
     // Inserts the row unless the owner already has `maxOpen` open, unexpired
-    // uploads; false then. Checked and inserted atomically per owner, so
-    // parallel calls can't pass the cap together.
-    createUpload(upload: UploadRecord, maxOpen: number): Promise<boolean>;
+    // uploads, or the upload would take their usedBytes past `maxBytes`.
+    // Checked and inserted atomically per owner, so parallel calls can't
+    // pass either limit together.
+    createUpload(
+        upload: UploadRecord,
+        limits: { maxOpen: number; maxBytes: number },
+    ): Promise<CreateUploadResult>;
     getUpload(ownerId: string, id: string): Promise<UploadRecord | null>;
     // Open and not yet past expiresAt, newest first. With
     // `includeExpired`, also open ones past it that the sweeper hasn't
@@ -294,6 +308,19 @@ async function insertFileWith(tx: SQL, record: FileRecord, requestId: string) {
                 ${event.requestId})`;
 }
 
+async function usedBytesWith(sql: SQL, ownerId: string): Promise<number> {
+    // bigint sums come back as strings; a user's total fits a double.
+    const [{ used }] = await sql`
+        SELECT
+            (SELECT coalesce(sum(size), 0) FROM files
+                WHERE owner_id = ${ownerId})
+          + (SELECT coalesce(sum(size), 0) FROM uploads
+                WHERE owner_id = ${ownerId} AND status = 'open'
+                    AND expires_at > now())
+            AS used`;
+    return Number(used);
+}
+
 export function createPostgresMetadata(
     sql: SQL,
 ): MetadataStore & UploadStore & Outbox {
@@ -311,6 +338,9 @@ export function createPostgresMetadata(
                 SELECT * FROM files WHERE owner_id = ${ownerId}
                 ORDER BY created_at DESC`;
             return rows.map(toRecord);
+        },
+        async usedBytes(ownerId) {
+            return usedBytesWith(sql, ownerId);
         },
         async deleteFile(ownerId, id) {
             // The upload row holds the name and digest too, so it goes with
@@ -341,9 +371,9 @@ export function createPostgresMetadata(
             return rows.length > 0;
         },
 
-        async createUpload(u, maxOpen) {
-            return sql.begin(async (tx) => {
-                // Serialises this owner's inserts for the count below.
+        async createUpload(u, { maxOpen, maxBytes }) {
+            return sql.begin(async (tx): Promise<CreateUploadResult> => {
+                // Serialises this owner's inserts for the checks below.
                 await tx`
                     SELECT pg_advisory_xact_lock(
                         hashtext('blob_storage.uploads'),
@@ -352,7 +382,9 @@ export function createPostgresMetadata(
                     SELECT count(*)::int AS open FROM uploads
                     WHERE owner_id = ${u.ownerId} AND status = 'open'
                         AND expires_at > now()`;
-                if (open >= maxOpen) return false;
+                if (open >= maxOpen) return "too_many_uploads";
+                const used = await usedBytesWith(tx, u.ownerId);
+                if (used + u.size > maxBytes) return "quota_exceeded";
                 await tx`
                     INSERT INTO uploads (id, file_id, owner_id, s3_upload_id,
                                          name, size, type, sha256, part_size,
@@ -362,7 +394,7 @@ export function createPostgresMetadata(
                             ${u.s3UploadId}, ${u.name}, ${u.size}, ${u.type},
                             ${u.sha256}, ${u.partSize}, ${u.partCount},
                             ${u.status}, ${u.createdAt}, ${u.expiresAt})`;
-                return true;
+                return "created";
             });
         },
         async getUpload(ownerId, id) {
@@ -500,6 +532,16 @@ export function createMemoryMetadata() {
                 .filter((record) => record.ownerId === ownerId)
                 .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
         },
+        async usedBytes(ownerId) {
+            let used = 0;
+            for (const record of files.values()) {
+                if (record.ownerId === ownerId) used += record.size;
+            }
+            for (const upload of await store.listOpenUploads(ownerId)) {
+                used += upload.size;
+            }
+            return used;
+        },
         async deleteFile(ownerId, id) {
             if (files.get(id)?.ownerId !== ownerId) return false;
             for (const [key, upload] of uploads) {
@@ -522,12 +564,14 @@ export function createMemoryMetadata() {
             if (reason) record.statusReason = reason;
             return true;
         },
-        async createUpload(upload, maxOpen) {
+        async createUpload(upload, { maxOpen, maxBytes }) {
             if (uploads.has(upload.id)) throw new Error("duplicate upload id");
             const open = await store.listOpenUploads(upload.ownerId);
-            if (open.length >= maxOpen) return false;
+            if (open.length >= maxOpen) return "too_many_uploads";
+            const used = await store.usedBytes(upload.ownerId);
+            if (used + upload.size > maxBytes) return "quota_exceeded";
             uploads.set(upload.id, { ...upload });
-            return true;
+            return "created";
         },
         async getUpload(ownerId, id) {
             const upload = uploads.get(id);

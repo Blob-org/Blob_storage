@@ -24,6 +24,7 @@ const routes = createRoutes({
     uploadLimits: {
         maxMultipartBytes: 4096,
         maxOpenUploads: 5,
+        maxUserBytes: 1024 ** 3,
         partUrlTtl: 60,
         uploadTtl: 600,
     },
