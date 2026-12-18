@@ -332,13 +332,15 @@ These run automatically as well:
 | Job | What it checks |
 | --- | --- |
 | `secrets (gitleaks)` | No secrets anywhere in the git history. |
-| `dependencies (bun audit)` | No known vulnerabilities of moderate severity or above in the dependencies. One dev-only advisory is ignored, with the reason given in the workflow. |
-| `codeql (…)` | Static analysis of the TypeScript and of the workflow files. Findings appear under the repo's **Security → Code scanning**. |
+| `dependencies (bun audit)` | No known vulnerabilities of moderate severity or above in the dependencies. One dev-only advisory is ignored; the reason is in Blob_infra's `reusable-security.yml`. |
+| `codeql (…)` | Static analysis of the TypeScript and of the workflow files. Findings appear under the repo's **Security → Code scanning**. Skipped (not failed) where code scanning isn't available. |
 | `image (trivy)` | Builds the Docker image and fails on HIGH or CRITICAL vulnerabilities that have a fix, or on secrets baked into the image. |
 
 Dependabot (`.github/dependabot.yml`) opens weekly update PRs for dependencies, the base image and the GitHub Actions. It skips releases younger than 14 days. Each release gets an SBOM (`sbom.cdx.json`, CycloneDX) listing everything in the image.
 
 ## PR rules
+
+The PR and security checks are shared: each workflow here calls its version in [Blob_infra](https://github.com/Blob-org/Blob_infra#shared-workflows) at `@v1`, so a check is changed there, not here. In branch protection the PR checks are named `pr-checks / labels` and `pr-checks / issue`.
 
 Every pull request runs `.github/workflows/pr-checks.yml`, which has two checks:
 
@@ -348,14 +350,9 @@ Every pull request runs `.github/workflows/pr-checks.yml`, which has two checks:
   - `#123` in the title
   - a branch named like `feat/123-short-desc`
 
-To make the checks block merging, add `labels` and `issue` as required status checks in the branch protection rule for `main`.
+To make the checks block merging, add `pr-checks / labels` and `pr-checks / issue` as required status checks in the branch protection rule for `main`.
 
-Run the issue check locally:
-
-```bash
-GITHUB_REPOSITORY=Blob-org/Blob_storage GITHUB_TOKEN=$(gh auth token) \
-  PR_TITLE="..." PR_BODY="Closes #1" HEAD_REF=feat/x bun scripts/check-issue.ts
-```
+The issue check is `scripts/check-issue.ts` in Blob_infra; see its README to run it locally.
 
 ## Releases
 

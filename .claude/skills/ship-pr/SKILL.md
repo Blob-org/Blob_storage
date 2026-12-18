@@ -8,7 +8,7 @@ description: Ship work from this repo as a pull request that passes the repo's P
 Every PR here runs `.github/workflows/pr-checks.yml`, and both of its checks must pass:
 
 - **labels**: the PR needs at least one of `feature`, `enhancement`, `bug` or `documentation`. Any of `wontfix`, `invalid` or `duplicate` fails it.
-- **issue**: the PR must reference an **open issue**, not a PR. `scripts/check-issue.ts` looks for `#N` in the PR title or description (so `Closes #N` counts), then for a branch named like `feat/N-short-desc`.
+- **issue**: the PR must reference an **open issue**, not a PR. Blob_infra's `scripts/check-issue.ts`, run by the shared workflow, looks for `#N` in the PR title or description (so `Closes #N` counts), then for a branch named like `feat/N-short-desc`.
 
 `ci.yml` also runs lint, typecheck and tests. The steps below make all three pass on the first try, so the user doesn't have to come back and fix the PR.
 
