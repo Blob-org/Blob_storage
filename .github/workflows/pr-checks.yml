@@ -1,7 +1,7 @@
 name: PR checks
 
 # Calls the shared workflow in Blob_infra (https://github.com/Blob-org/Blob_infra#shared-workflows).
-# Change the check there, not here.
+# Change the check there, not here. Pinned by commit; Dependabot bumps it.
 on:
   pull_request:
     types: [opened, reopened, edited, synchronize, labeled, unlabeled]
@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   pr-checks:
-    uses: Blob-org/Blob_infra/.github/workflows/reusable-pr-checks.yml@v1
+    uses: Blob-org/Blob_infra/.github/workflows/reusable-pr-checks.yml@c1b723c08491b4fd83faef512053061e693089d8 # v1.1.0
     permissions:
       contents: read
       issues: read
