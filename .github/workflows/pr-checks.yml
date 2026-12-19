@@ -1,5 +1,7 @@
 name: PR checks
 
+# Calls the shared workflow in Blob_infra (https://github.com/Blob-org/Blob_infra#shared-workflows).
+# Change the check there, not here. Pinned by commit; Dependabot bumps it.
 on:
   pull_request:
     types: [opened, reopened, edited, synchronize, labeled, unlabeled]
@@ -12,47 +14,8 @@ permissions:
   contents: read
 
 jobs:
-  labels:
-    name: labels
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require a type label
-        env:
-          LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
-        run: |
-          allowed='["feature","enhancement","bug","documentation"]'
-          blocked='["wontfix","invalid","duplicate"]'
-          echo "Labels on PR: $LABELS"
-
-          bad=$(jq -rn --argjson l "$LABELS" --argjson b "$blocked" '$l - ($l - $b) | join(", ")')
-          if [ -n "$bad" ]; then
-            echo "::error::PR has blocking label(s): $bad"
-            exit 1
-          fi
-
-          ok=$(jq -rn --argjson l "$LABELS" --argjson a "$allowed" '$l - ($l - $a) | length')
-          if [ "$ok" -eq 0 ]; then
-            echo "::error::Add at least one type label: feature, enhancement, bug or documentation."
-            exit 1
-          fi
-
-  issue:
-    name: issue
-    # Dependabot's update PRs have no issue to link.
-    if: github.event.pull_request.user.login != 'dependabot[bot]'
-    runs-on: ubuntu-latest
+  pr-checks:
+    uses: Blob-org/Blob_infra/.github/workflows/reusable-pr-checks.yml@c1b723c08491b4fd83faef512053061e693089d8 # v1.1.0
     permissions:
       contents: read
       issues: read
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: oven-sh/setup-bun@v2
-
-      - name: Match PR to an open issue
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-          HEAD_REF: ${{ github.head_ref }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bun scripts/check-issue.ts
