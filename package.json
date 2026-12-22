@@ -30,6 +30,6 @@
     "@aws-sdk/credential-provider-node": "^3.972.102",
     "@aws-sdk/s3-request-presigner": "^3.1189.0",
     "@platformatic/kafka": "^2.21.0",
-    "jose": "^6.2.12"
+    "jose": "^6.3.1"
   }
 }
