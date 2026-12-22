@@ -1,4 +1,5 @@
 import type { S3Client } from "bun";
+import type { S3Clients } from "./s3Credentials";
 
 type PutOptions = { type: string; contentDisposition?: string };
 
@@ -36,27 +37,36 @@ export function fileKey(ownerId: string, id: string): string {
 // when clients reach S3 at another address than the server does (e.g. Docker:
 // the server uses http://s3:9090, the browser http://localhost:9090).
 // Signing is local, so it never makes a request.
+//
+// Pass a function instead of a client when credentials rotate (see
+// s3Credentials.ts): each call then uses the clients current at that moment.
 export function createS3Store(
-    client: S3Client,
-    presignClient: S3Client = client,
+    client: S3Client | S3Clients,
+    presignClient?: S3Client,
 ): FileStore {
+    const clients: S3Clients =
+        typeof client === "function"
+            ? client
+            : () => ({ client, presignClient: presignClient ?? client });
+    const s3 = () => clients().client;
     return {
         async put(key, data, opts) {
-            await client.write(key, data, opts);
+            await s3().write(key, data, opts);
         },
         async readJson(key) {
-            const file = client.file(key);
+            const file = s3().file(key);
             return (await file.exists()) ? file.json() : null;
         },
         async hash(key) {
-            const file = client.file(key);
+            const file = s3().file(key);
             if (!(await file.exists())) return null;
             return hashStream(file.stream());
         },
         async exists(key) {
-            return client.file(key).exists();
+            return s3().file(key).exists();
         },
         async list(prefix) {
+            const client = s3();
             const keys: string[] = [];
             let continuationToken: string | undefined;
             do {
@@ -69,10 +79,13 @@ export function createS3Store(
             return keys;
         },
         async remove(key) {
-            await client.unlink(key);
+            await s3().unlink(key);
         },
         signedUrl(key, expiresIn) {
-            return presignClient.presign(key, { expiresIn, method: "GET" });
+            return clients().presignClient.presign(key, {
+                expiresIn,
+                method: "GET",
+            });
         },
     };
 }

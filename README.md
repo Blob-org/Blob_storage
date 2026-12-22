@@ -27,7 +27,7 @@ Bun loads `.env` automatically, and `.env` is ignored by git.
 | `KAFKA_BROKERS` | **required** for the relay | Comma-separated Kafka bootstrap servers for `src/relay.ts`, e.g. `localhost:9094`. The API server doesn't use it. |
 | `S3_BUCKET` | **required** | Bucket that holds the files. |
 | `S3_REGION` | — | Bucket region, e.g. `eu-central-1`. |
-| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | **required** | Access key of the IAM user below. The `AWS_*` names work too. |
+| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | AWS credential chain | Access key of the IAM user below. The `AWS_*` names work too. Leave both unset on EKS: credentials then come from Pod Identity (see [Running on EKS](#running-on-eks)). |
 | `S3_ENDPOINT` | AWS | Set only for a local S3-compatible server such as S3Mock. |
 | `S3_PUBLIC_ENDPOINT` | `S3_ENDPOINT` | Address that clients use to reach S3, if it differs from the server's (Docker). Download links are signed for it. |
 | `MAX_UPLOAD_BYTES` | `26214400` (25 MB) | Larger uploads get `413`. |
@@ -55,6 +55,7 @@ Bun loads `.env` automatically, and `.env` is ignored by git.
 | `src/relay.ts`, `src/broker.ts` | The outbox relay (its own process) and the Kafka producer it publishes with (see [Upload events](#upload-events)). |
 | `scripts/backfill-records.ts` | One-off copy of pre-Postgres `<key>.json` records from S3 into the `files` table. |
 | `src/storage.ts` | `FileStore` interface with an S3 implementation (`createS3Store`, using Bun's built-in `S3Client`) and an in-memory one for tests. `fileKey(owner, id)` builds `files/<owner>/<id>`. |
+| `src/s3Credentials.ts` | Without an access key in the environment, loads AWS credentials through the SDK's default chain (EKS Pod Identity) for Bun's `S3Client` and refreshes them before they expire. |
 | `Dockerfile`, `compose.yaml` | Container image and the local Docker stack (see [Run with Docker](#run-with-docker)). |
 | `openapi.yaml`, `src/docs.ts` | OpenAPI spec and the `/docs` + `/openapi.json` routes. `src/openapi.test.ts` fails if a route is added or removed without updating the spec. |
 | `src/auth.ts` | `createVerifier(...)`: checks the `Authorization: Bearer` JWT against auth_service's public keys. |
@@ -206,6 +207,12 @@ One-time setup in the AWS console:
    S3_SECRET_ACCESS_KEY=...
    ```
 
+#### Running on EKS
+
+In production the server and the checksum consumer run on EKS with no access key. [Blob_infra](https://github.com/Blob-org/Blob_infra#cloud-resources-terraform) creates an IAM role for each (`storage` with the policy above, `checksum` with `s3:GetObject` only) and binds it to the pod's service account with EKS Pod Identity. Leave `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` unset there and set `S3_BUCKET` and `S3_REGION` only.
+
+Bun's `S3Client` can't fetch those credentials itself, so `src/s3Credentials.ts` loads them through the AWS SDK's default chain (Pod Identity, IRSA, SSO or a profile) and passes them, with their session token, to Bun's client. It fetches new ones 20 minutes before they expire, so a presigned part URL (15 minutes) or download link always outlives the credentials that signed it; keep `PART_URL_TTL` and `DOWNLOAD_URL_TTL` under 20 minutes. If a refresh fails, the current credentials stay in use and it retries every 30 s, logging `s3 credentials refresh failed`. The multipart calls use the AWS SDK, which finds the same credentials on its own.
+
 To develop without AWS, run a local S3-compatible server. [Adobe S3Mock](https://github.com/adobe/S3Mock) works and accepts any credentials:
 
 ```bash
@@ -269,6 +276,8 @@ Every line has `time` (ISO 8601), `level`, `service` (`"blob"`) and `message`. L
 | warn | `upload rejected` | `reason` (`too large`, `missing file` or `bad form`), `userId`, and `size` when too large |
 | debug | `files listed` | `count`, `userId` |
 | info | `download link issued` | `fileId`, `userId`, `expiresAt` |
+| info | `s3 credentials refreshed` | `expiresAt` (EKS only: credentials from the AWS chain) |
+| warn | `s3 credentials refresh failed` | `error`, `expiresAt` of the credentials still in use; retried every 30 s |
 | info | `file not found` | `fileId`, `userId` |
 | info | `file deleted` | `fileId`, `size`, `userId` |
 | info | `all files deleted` | `count`, `userId` (`DELETE /files`) |

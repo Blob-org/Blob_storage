@@ -12,6 +12,7 @@ import {
 import { type MultipartStore, multipartFromEnv } from "./multipart";
 import { withRequestLog } from "./requestLog";
 import { createRoutes } from "./routes";
+import { hasStaticKeys, refreshingS3Clients } from "./s3Credentials";
 import { createS3Store, type FileStore } from "./storage";
 import { startSweeper } from "./sweeper";
 
@@ -31,14 +32,20 @@ function verifierFromEnv(): Verify {
 
 // S3Client reads S3_REGION, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY and
 // S3_ENDPOINT (or their AWS_* equivalents) from the environment itself.
+// Without an access key (EKS Pod Identity, IRSA, SSO…), credentials come
+// from the AWS SDK's default chain and are refreshed before they expire.
 // S3_PUBLIC_ENDPOINT, if set, is the address clients use to reach S3.
-export function storeFromEnv(): FileStore {
+export async function storeFromEnv(log?: Logger): Promise<FileStore> {
     if (!process.env.S3_BUCKET && !process.env.AWS_BUCKET) {
         throw new Error(
             "S3_BUCKET is not set. Add the S3_* variables to .env (see README).",
         );
     }
     const publicEndpoint = process.env.S3_PUBLIC_ENDPOINT;
+    if (!hasStaticKeys(process.env)) {
+        const { clients } = await refreshingS3Clients({ publicEndpoint, log });
+        return createS3Store(clients);
+    }
     return createS3Store(
         new S3Client(),
         publicEndpoint ? new S3Client({ endpoint: publicEndpoint }) : undefined,
@@ -50,7 +57,7 @@ const numberFromEnv = (name: string, fallback: number) =>
 
 export function startServer({
     port = 3000,
-    store = storeFromEnv(),
+    store,
     metadata = metadataFromEnv().metadata,
     verify = verifierFromEnv(),
     corsOrigin = process.env.CORS_ORIGIN ?? "http://localhost:5173",
@@ -66,7 +73,7 @@ export function startServer({
     log = createLogger({ service: "blob" }),
 }: {
     port?: number;
-    store?: FileStore;
+    store: FileStore;
     metadata?: MetadataStore & UploadStore;
     verify?: Verify;
     corsOrigin?: string;
@@ -80,7 +87,7 @@ export function startServer({
     uploadTtl?: number;
     minPartSize?: number;
     log?: Logger;
-} = {}) {
+}) {
     return Bun.serve({
         port,
         // Room for the multipart envelope around a max-size file.
@@ -127,7 +134,8 @@ if (import.meta.main) {
     const { sql, metadata } = metadataFromEnv();
     await migrate(sql);
     const multipart = multipartFromEnv();
-    const server = startServer({ log, metadata, multipart });
+    const store = await storeFromEnv(log);
+    const server = startServer({ log, store, metadata, multipart });
     log.info("listening", { port: server.port });
     startSweeper({
         metadata,

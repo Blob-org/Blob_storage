@@ -21,7 +21,7 @@ await sql.unsafe(consumerSchema);
 const handle = createRunner({
     name: GROUP,
     processed: postgresProcessedEvents(sql, GROUP),
-    handler: checksumHandler({ store: storeFromEnv(), metadata }),
+    handler: checksumHandler({ store: await storeFromEnv(log), metadata }),
     log,
     maxAttempts: Number(process.env.CHECKSUM_MAX_ATTEMPTS) || 5,
 });
