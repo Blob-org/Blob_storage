@@ -1,0 +1,19 @@
+name: Static analysis
+
+# Calls the shared workflow in Blob_infra (https://github.com/Blob-org/Blob_infra#shared-workflows).
+# Change the check there, not here. Pinned by commit; Dependabot bumps it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: static-analysis-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  static-analysis:
+    uses: Blob-org/Blob_infra/.github/workflows/reusable-static-analysis.yml@94f342f52805eecd3db45ba932939903bbe99146 # v1.2.0
